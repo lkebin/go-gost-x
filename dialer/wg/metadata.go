@@ -49,6 +49,10 @@ type metadata struct {
 	dns           []netip.Addr
 	mtu           int
 	keepalive     time.Duration
+	// l3 switches the tunnel from a TCP/UDP dialer (netstack) to a raw IP pipe.
+	// The two cannot coexist: wireguard-go hands every packet to exactly one
+	// consumer, so a device is either a netstack or an L3 bridge.
+	l3 bool
 }
 
 // getStrings returns a list-valued metadata field. mdutil.GetStrings only
@@ -105,6 +109,7 @@ func (d *wgDialer) parseMetadata(md mdata.Metadata) error {
 		keyDNS           = "dns"
 		keyMTU           = "mtu"
 		keyKeepalive     = "keepalive"
+		keyL3            = "l3"
 	)
 
 	s := mdutil.GetString(md, keyPrivateKey, "wg.privateKey")
@@ -191,5 +196,6 @@ func (d *wgDialer) parseMetadata(md mdata.Metadata) error {
 	d.md.dns = dns
 	d.md.mtu = mtu
 	d.md.keepalive = keepalive
+	d.md.l3 = mdutil.GetBool(md, keyL3, "wg.l3")
 	return nil
 }

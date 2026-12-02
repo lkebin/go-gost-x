@@ -14,10 +14,12 @@ import (
 	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
-// wgDevice owns the userspace WireGuard device and its gVisor netstack.
+// wgDevice owns the userspace WireGuard device plus one consumer of its packets:
+// a gVisor netstack for TCP/UDP dialing, or an l3 pipe for raw IP.
 type wgDevice struct {
 	dev *device.Device
 	net *netstack.Net
+	l3  *l3Pipe
 }
 
 // Close tears down the device; wireguard-go's Device.Close also closes the
@@ -91,6 +93,16 @@ func newDevice(ctx context.Context, md metadata, log logger.Logger, mark int) (*
 		addrs = append(addrs, p.Addr())
 	}
 
+	if md.l3 {
+		dev, pipe, err := newL3WireGuard(md, endpoint, log, mark)
+		if err != nil {
+			return nil, err
+		}
+		registerIPTunnel(md.endpoint, pipe)
+		log.Infof("wg: l3 tunnel up, endpoint=%s, local=%v, mtu=%d", endpoint, md.localIPs, md.mtu)
+		return &wgDevice{dev: dev, l3: pipe}, nil
+	}
+
 	tunDev, netStack, err := netstack.CreateNetTUN(addrs, md.dns, md.mtu)
 	if err != nil {
 		return nil, fmt.Errorf("wg: create netstack: %w", err)
@@ -113,4 +125,28 @@ func newDevice(ctx context.Context, md metadata, log logger.Logger, mark int) (*
 
 	log.Infof("wg: tunnel up, endpoint=%s, local=%v, mtu=%d", endpoint, md.localIPs, md.mtu)
 	return &wgDevice{dev: dev, net: netStack}, nil
+}
+
+// newL3WireGuard creates the device in raw-IP mode: no netstack, so every packet
+// is either written by, or handed to, the bridge.
+func newL3WireGuard(md metadata, endpoint netip.AddrPort, log logger.Logger, mark int) (*device.Device, *l3Pipe, error) {
+	tunDev := newL3Device(md.mtu)
+
+	dev := device.NewDevice(tunDev, newBind(), wgLogger(log))
+	if err := dev.IpcSet(ipcConfig(md, endpoint)); err != nil {
+		dev.Close()
+		return nil, nil, fmt.Errorf("wg: configure device: %w", err)
+	}
+	if mark > 0 {
+		if err := dev.BindSetMark(uint32(mark)); err != nil {
+			log.Warnf("wg: set socket mark %d: %v", mark, err)
+		}
+	}
+	if err := dev.Up(); err != nil {
+		dev.Close()
+		return nil, nil, fmt.Errorf("wg: bring device up: %w", err)
+	}
+	tunDev.start()
+
+	return dev, &l3Pipe{dev: tunDev, addrs: md.localIPs}, nil
 }

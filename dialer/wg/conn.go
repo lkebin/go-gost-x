@@ -2,6 +2,7 @@ package wg
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,11 +18,27 @@ import (
 // the tunnel (mirrors dialer/hysteria's hyClientConn).
 type conn struct {
 	net    *netstack.Net
+	l3     *l3Pipe
 	hasDNS bool
+}
+
+// ErrNoTCPInL3Mode is returned by TCP/UDP in l3 mode: the device has no netstack,
+// so callers must bridge whole IP packets instead of dialing inside the tunnel.
+var ErrNoTCPInL3Mode = errors.New("wg: l3 mode has no tcp/udp dialing, bridge raw IP instead")
+
+// IPTunnel exposes the raw IP path when the tunnel runs in l3 mode.
+func (c *conn) IPTunnel() IPTunnel {
+	if c.l3 == nil {
+		return nil
+	}
+	return c.l3
 }
 
 // TCP dials addr inside the tunnel.
 func (c *conn) TCP(ctx context.Context, addr string) (net.Conn, error) {
+	if c.l3 != nil {
+		return nil, ErrNoTCPInL3Mode
+	}
 	ap, err := c.addrPort(ctx, addr)
 	if err != nil {
 		return nil, err
@@ -31,6 +48,9 @@ func (c *conn) TCP(ctx context.Context, addr string) (net.Conn, error) {
 
 // UDP dials addr inside the tunnel, returning a connected datagram socket.
 func (c *conn) UDP(ctx context.Context, addr string) (net.PacketConn, error) {
+	if c.l3 != nil {
+		return nil, ErrNoTCPInL3Mode
+	}
 	ap, err := c.addrPort(ctx, addr)
 	if err != nil {
 		return nil, err
