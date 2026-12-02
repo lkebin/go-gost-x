@@ -89,13 +89,27 @@ func (d *l3Device) BatchSize() int { return d.batchSize }
 // Read hands outbound packets to wireguard-go, blocking until one is queued or
 // the device closes.
 func (d *l3Device) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
+	var pkt []byte
 	select {
 	case <-d.closed:
 		return 0, ErrL3Closed
-	case pkt := <-d.outbound:
-		n := copy(bufs[0][offset:], pkt)
-		sizes[0] = n
-		return 1, nil
+	case pkt = <-d.outbound:
+	}
+
+	// BatchSize advertises more than one, so drain whatever else is already
+	// queued: one wake-up per burst instead of per packet.
+	n := 0
+	for {
+		sizes[n] = copy(bufs[n][offset:], pkt)
+		n++
+		if n == len(bufs) {
+			return n, nil
+		}
+		select {
+		case pkt = <-d.outbound:
+		default:
+			return n, nil
+		}
 	}
 }
 

@@ -20,6 +20,8 @@ type wgDevice struct {
 	dev *device.Device
 	net *netstack.Net
 	l3  *l3Pipe
+	// endpoint keys the l3 pipe in the lookup table; empty in netstack mode.
+	endpoint string
 }
 
 // Close tears down the device; wireguard-go's Device.Close also closes the
@@ -29,6 +31,8 @@ func (d *wgDevice) Close() error {
 		return nil
 	}
 	d.dev.Close()
+	// Drop the lookup entry so a caller can never write into a dead device.
+	unregisterIPTunnel(d.endpoint, d.l3)
 	return nil
 }
 
@@ -100,7 +104,7 @@ func newDevice(ctx context.Context, md metadata, log logger.Logger, mark int) (*
 		}
 		registerIPTunnel(md.endpoint, pipe)
 		log.Infof("wg: l3 tunnel up, endpoint=%s, local=%v, mtu=%d", endpoint, md.localIPs, md.mtu)
-		return &wgDevice{dev: dev, l3: pipe}, nil
+		return &wgDevice{dev: dev, l3: pipe, endpoint: md.endpoint}, nil
 	}
 
 	tunDev, netStack, err := netstack.CreateNetTUN(addrs, md.dns, md.mtu)

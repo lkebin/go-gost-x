@@ -125,3 +125,49 @@ func TestL3ModeRejectsTCPAndUDP(t *testing.T) {
 		t.Fatal("IPTunnel() must expose the raw IP path in l3 mode")
 	}
 }
+
+// BatchSize advertises multiple packets, so one Read should drain the queue
+// instead of waking wireguard-go once per packet.
+func TestL3ReadDrainsBatch(t *testing.T) {
+	dev, pipe := newTestPipe(1420)
+	for i := 0; i < 3; i++ {
+		if err := pipe.WriteIP([]byte{0x45, byte(i)}); err != nil {
+			t.Fatalf("WriteIP %d: %v", i, err)
+		}
+	}
+
+	bufs := [][]byte{make([]byte, 1500), make([]byte, 1500), make([]byte, 1500), make([]byte, 1500)}
+	sizes := make([]int, 4)
+	n, err := dev.Read(bufs, sizes, 0)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if n != 3 {
+		t.Fatalf("Read returned %d packets, want 3", n)
+	}
+	for i := 0; i < 3; i++ {
+		if sizes[i] != 2 || bufs[i][1] != byte(i) {
+			t.Fatalf("packet %d = %v (size %d), out of order or truncated", i, bufs[i][:sizes[i]], sizes[i])
+		}
+	}
+}
+
+// A closed device must disappear from the lookup table, so a caller cannot
+// write into a device that wireguard-go has already torn down.
+func TestL3RegistryDropsOnClose(t *testing.T) {
+	dev, pipe := newTestPipe(1420)
+	registerIPTunnel("wg.example.com:51820", pipe)
+
+	if _, ok := LookupIPTunnel("wg.example.com:51820"); !ok {
+		t.Fatal("tunnel was not registered")
+	}
+
+	wg := &wgDevice{dev: nil, l3: pipe, endpoint: "wg.example.com:51820"}
+	pipe.Close()
+	unregisterIPTunnel(wg.endpoint, pipe)
+
+	if _, ok := LookupIPTunnel("wg.example.com:51820"); ok {
+		t.Fatal("a closed tunnel is still reachable from the lookup table")
+	}
+	_ = dev
+}
