@@ -11,28 +11,25 @@ import (
 
 	"github.com/go-gost/core/logger"
 	"golang.zx2c4.com/wireguard/device"
-	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
-// wgDevice owns the userspace WireGuard device plus one consumer of its packets:
-// a gVisor netstack for TCP/UDP dialing, or an l3 pipe for raw IP.
+// wgDevice owns the userspace WireGuard device plus its userspace network:
+// our own gvisor stack with outbound dialing and inbound any-port relay.
 type wgDevice struct {
 	dev *device.Device
-	net *netstack.Net
-	l3  *l3Pipe
-	// endpoint keys the l3 pipe in the lookup table; empty in netstack mode.
-	endpoint string
+	ts  *tunnelStack
 }
 
-// Close tears down the device; wireguard-go's Device.Close also closes the
-// netstack and is idempotent.
+// Close tears down the device then its stack. wireguard's Device.Close also
+// closes the tun (l3Device.Close is idempotent).
 func (d *wgDevice) Close() error {
 	if d == nil || d.dev == nil {
 		return nil
 	}
 	d.dev.Close()
-	// Drop the lookup entry so a caller can never write into a dead device.
-	unregisterIPTunnel(d.endpoint, d.l3)
+	if d.ts != nil {
+		return d.ts.close()
+	}
 	return nil
 }
 
@@ -54,10 +51,10 @@ func resolveEndpoint(ctx context.Context, endpoint string) (netip.AddrPort, erro
 	}
 	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
 	if err != nil {
-		return netip.AddrPort{}, fmt.Errorf("resolve endpoint %q: %w", endpoint, err)
+		return netip.AddrPort{}, fmt.Errorf("resolve endpoint %q: %w", host, err)
 	}
 	if len(ips) == 0 {
-		return netip.AddrPort{}, fmt.Errorf("resolve endpoint %q: no address", endpoint)
+		return netip.AddrPort{}, fmt.Errorf("resolve endpoint %q: no address", host)
 	}
 	return netip.AddrPortFrom(ips[0], uint16(p)), nil
 }
@@ -85,33 +82,15 @@ func wgLogger(log logger.Logger) *device.Logger {
 	}
 }
 
-// newDevice creates and brings up the userspace WireGuard device.
+// newDevice creates the WireGuard device over the raw IP pipe and attaches
+// our own gvisor stack: outbound gonet dialing + inbound any-port relay.
 func newDevice(ctx context.Context, md metadata, log logger.Logger, mark int) (*wgDevice, error) {
 	endpoint, err := resolveEndpoint(ctx, md.endpoint)
 	if err != nil {
 		return nil, fmt.Errorf("wg: %w", err)
 	}
 
-	addrs := make([]netip.Addr, 0, len(md.localIPs))
-	for _, p := range md.localIPs {
-		addrs = append(addrs, p.Addr())
-	}
-
-	if md.l3 {
-		dev, pipe, err := newL3WireGuard(md, endpoint, log, mark)
-		if err != nil {
-			return nil, err
-		}
-		registerIPTunnel(md.endpoint, pipe)
-		log.Infof("wg: l3 tunnel up, endpoint=%s, local=%v, mtu=%d", endpoint, md.localIPs, md.mtu)
-		return &wgDevice{dev: dev, l3: pipe, endpoint: md.endpoint}, nil
-	}
-
-	tunDev, netStack, err := netstack.CreateNetTUN(addrs, md.dns, md.mtu)
-	if err != nil {
-		return nil, fmt.Errorf("wg: create netstack: %w", err)
-	}
-
+	tunDev := newL3Device(md.mtu)
 	dev := device.NewDevice(tunDev, newBind(), wgLogger(log))
 	if err := dev.IpcSet(ipcConfig(md, endpoint)); err != nil {
 		dev.Close()
@@ -126,31 +105,15 @@ func newDevice(ctx context.Context, md metadata, log logger.Logger, mark int) (*
 		dev.Close()
 		return nil, fmt.Errorf("wg: bring device up: %w", err)
 	}
-
-	log.Infof("wg: tunnel up, endpoint=%s, local=%v, mtu=%d", endpoint, md.localIPs, md.mtu)
-	return &wgDevice{dev: dev, net: netStack}, nil
-}
-
-// newL3WireGuard creates the device in raw-IP mode: no netstack, so every packet
-// is either written by, or handed to, the bridge.
-func newL3WireGuard(md metadata, endpoint netip.AddrPort, log logger.Logger, mark int) (*device.Device, *l3Pipe, error) {
-	tunDev := newL3Device(md.mtu)
-
-	dev := device.NewDevice(tunDev, newBind(), wgLogger(log))
-	if err := dev.IpcSet(ipcConfig(md, endpoint)); err != nil {
-		dev.Close()
-		return nil, nil, fmt.Errorf("wg: configure device: %w", err)
-	}
-	if mark > 0 {
-		if err := dev.BindSetMark(uint32(mark)); err != nil {
-			log.Warnf("wg: set socket mark %d: %v", mark, err)
-		}
-	}
-	if err := dev.Up(); err != nil {
-		dev.Close()
-		return nil, nil, fmt.Errorf("wg: bring device up: %w", err)
-	}
 	tunDev.start()
 
-	return dev, &l3Pipe{dev: tunDev, addrs: md.localIPs}, nil
+	pipe := &l3Pipe{dev: tunDev, addrs: md.localIPs}
+	ts, err := newTunnelStack(pipe, md.localIPs, md.allowedIPs, md.dns, log)
+	if err != nil {
+		dev.Close()
+		return nil, fmt.Errorf("wg: create stack: %w", err)
+	}
+
+	log.Infof("wg: tunnel up (inbound relay on), endpoint=%s, local=%v, mtu=%d", endpoint, md.localIPs, md.mtu)
+	return &wgDevice{dev: dev, ts: ts}, nil
 }

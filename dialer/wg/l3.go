@@ -26,24 +26,6 @@ var (
 	ErrL3TooLarge = errors.New("wg: packet exceeds mtu")
 )
 
-// IPTunnel is the raw IP path of a WireGuard device, for callers that bridge
-// whole IP packets (ICMP, or inbound connections to this peer) instead of
-// dialing TCP/UDP inside the tunnel.
-type IPTunnel interface {
-	// WriteIP sends one IP packet into the tunnel.
-	WriteIP(pkt []byte) error
-	// ReadIP returns the next packet that arrived from the tunnel.
-	ReadIP() ([]byte, error)
-	// Addresses are the tunnel addresses configured for this peer.
-	Addresses() []netip.Prefix
-	// MTU of the tunnel device.
-	MTU() int
-	// Dropped counts inbound packets discarded because the queue was full.
-	Dropped() uint64
-	// Close shuts the tunnel down and unblocks pending reads.
-	Close() error
-}
-
 // l3Device is a tun.Device whose packets travel over Go queues instead of a
 // kernel interface. wireguard-go reads from it to encrypt, and writes into it
 // after decrypting, so it is the natural seam for an IP-level bridge: the same
@@ -149,8 +131,6 @@ type l3Pipe struct {
 	addrs []netip.Prefix
 }
 
-var _ IPTunnel = (*l3Pipe)(nil)
-
 func (p *l3Pipe) WriteIP(pkt []byte) error {
 	select {
 	case <-p.dev.closed:
@@ -186,32 +166,3 @@ func (p *l3Pipe) MTU() int { return p.dev.mtu }
 func (p *l3Pipe) Dropped() uint64 { return p.dev.dropped.Load() }
 
 func (p *l3Pipe) Close() error { return p.dev.Close() }
-// ipTunnels exposes l3 pipes to callers that live outside the dialer, such as an
-// application bridging its own TUN into this tunnel. Keyed by the configured
-// endpoint, which is what the caller has in its configuration.
-var ipTunnels sync.Map // string -> IPTunnel
-
-func registerIPTunnel(key string, t IPTunnel) {
-	if key == "" || t == nil {
-		return
-	}
-	ipTunnels.Store(key, t)
-}
-
-// LookupIPTunnel returns the raw IP path of the tunnel configured for endpoint,
-// or false when no l3 tunnel with that endpoint is up.
-func LookupIPTunnel(endpoint string) (IPTunnel, bool) {
-	v, ok := ipTunnels.Load(endpoint)
-	if !ok {
-		return nil, false
-	}
-	t, ok := v.(IPTunnel)
-	return t, ok
-}
-
-// unregisterIPTunnel is called when a device is torn down.
-func unregisterIPTunnel(key string, t IPTunnel) {
-	if cur, ok := ipTunnels.Load(key); ok && cur == t {
-		ipTunnels.Delete(key)
-	}
-}

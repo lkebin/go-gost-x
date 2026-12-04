@@ -1,7 +1,6 @@
 package wg
 
 import (
-	"context"
 	"net/netip"
 	"testing"
 )
@@ -110,22 +109,6 @@ func TestL3PipeReportsConfiguration(t *testing.T) {
 
 // In l3 mode the tunnel has no netstack, so pretending to dial TCP/UDP would
 // hand callers a connection that can never carry data.
-func TestL3ModeRejectsTCPAndUDP(t *testing.T) {
-	dev, pipe := newTestPipe(1420)
-	c := &conn{l3: pipe}
-	_ = dev
-
-	if _, err := c.TCP(context.Background(), "192.168.2.1:22"); err != ErrNoTCPInL3Mode {
-		t.Fatalf("TCP err = %v, want ErrNoTCPInL3Mode", err)
-	}
-	if _, err := c.UDP(context.Background(), "192.168.2.1:53"); err != ErrNoTCPInL3Mode {
-		t.Fatalf("UDP err = %v, want ErrNoTCPInL3Mode", err)
-	}
-	if c.IPTunnel() == nil {
-		t.Fatal("IPTunnel() must expose the raw IP path in l3 mode")
-	}
-}
-
 // BatchSize advertises multiple packets, so one Read should drain the queue
 // instead of waking wireguard-go once per packet.
 func TestL3ReadDrainsBatch(t *testing.T) {
@@ -154,20 +137,3 @@ func TestL3ReadDrainsBatch(t *testing.T) {
 
 // A closed device must disappear from the lookup table, so a caller cannot
 // write into a device that wireguard-go has already torn down.
-func TestL3RegistryDropsOnClose(t *testing.T) {
-	dev, pipe := newTestPipe(1420)
-	registerIPTunnel("wg.example.com:51820", pipe)
-
-	if _, ok := LookupIPTunnel("wg.example.com:51820"); !ok {
-		t.Fatal("tunnel was not registered")
-	}
-
-	wg := &wgDevice{dev: nil, l3: pipe, endpoint: "wg.example.com:51820"}
-	pipe.Close()
-	unregisterIPTunnel(wg.endpoint, pipe)
-
-	if _, ok := LookupIPTunnel("wg.example.com:51820"); ok {
-		t.Fatal("a closed tunnel is still reachable from the lookup table")
-	}
-	_ = dev
-}

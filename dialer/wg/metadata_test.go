@@ -240,22 +240,3 @@ func TestParseMetadata_InvalidEndpoint(t *testing.T) {
 
 // l3 turns the tunnel from a TCP/UDP dialer into a raw IP pipe; both are parsed
 // from the same metadata block, so the default must stay false.
-func TestMetadataL3Flag(t *testing.T) {
-	d := &wgDialer{}
-	if err := d.parseMetadata(xmetadata.NewMetadata(validRaw())); err != nil {
-		t.Fatalf("parseMetadata: %v", err)
-	}
-	if d.md.l3 {
-		t.Fatal("l3 must default to false")
-	}
-
-	raw := validRaw()
-	raw["l3"] = true
-	d2 := &wgDialer{}
-	if err := d2.parseMetadata(xmetadata.NewMetadata(raw)); err != nil {
-		t.Fatalf("parseMetadata with l3: %v", err)
-	}
-	if !d2.md.l3 {
-		t.Fatal("l3: true was not parsed")
-	}
-}

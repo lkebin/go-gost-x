@@ -65,10 +65,7 @@ func (d *wgDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOpt
 	if err != nil {
 		return nil, err
 	}
-	if dev.l3 != nil {
-		return &conn{l3: dev.l3, hasDNS: len(d.md.dns) > 0}, nil
-	}
-	return &conn{net: dev.net, hasDNS: len(d.md.dns) > 0}, nil
+	return &conn{ts: dev.ts, hasDNS: len(d.md.dns) > 0}, nil
 }
 
 func (d *wgDialer) device(ctx context.Context, options dialer.DialOptions) (*wgDevice, error) {
