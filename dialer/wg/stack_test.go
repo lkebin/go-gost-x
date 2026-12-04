@@ -16,7 +16,6 @@ func newTestStack(t *testing.T) (*l3Device, *tunnelStack) {
 	pipe := &l3Pipe{dev: dev, addrs: []netip.Prefix{netip.MustParsePrefix("10.7.0.1/32")}}
 	s, err := newTunnelStack(pipe,
 		[]netip.Prefix{netip.MustParsePrefix("10.7.0.1/32")},
-		[]netip.Prefix{netip.MustParsePrefix("10.7.0.0/24")},
 		nil, xlogger.Nop())
 	if err != nil {
 		t.Fatal(err)
@@ -65,7 +64,7 @@ func TestStackDialEmitsSYN(t *testing.T) {
 func TestStackCloseUnblocksPipe(t *testing.T) {
 	dev := newL3Device(1420)
 	pipe := &l3Pipe{dev: dev}
-	s, err := newTunnelStack(pipe, nil, nil, nil, xlogger.Nop())
+	s, err := newTunnelStack(pipe, nil, nil, xlogger.Nop())
 	if err != nil {
 		t.Fatal(err)
 	}

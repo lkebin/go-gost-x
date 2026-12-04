@@ -16,7 +16,7 @@ import (
 const (
 	relayDialTimeout = 5 * time.Second
 	relayUDPIdle     = 60 * time.Second
-	relayBufSize     = 1500
+	relayBufSize     = 65536 // max UDP datagram: smaller buffers silently truncate
 )
 
 // relayHandler relays inbound tunnel connections (any port, via the stack's
@@ -24,7 +24,7 @@ const (
 // interface address for services bound only to the LAN.
 type relayHandler struct {
 	log       logger.Logger
-	localNets []netip.Prefix // localIPs + allowedIPs: relaying into these would loop
+	localNets []netip.Prefix // this peer's localIPs: relaying into these would self-connect
 	ifce      func() string  // primary interface name; injectable for tests
 }
 

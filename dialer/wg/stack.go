@@ -39,7 +39,7 @@ type tunnelStack struct {
 	dnsPort uint16 // 53 in production; tests point it at a local fake server
 }
 
-func newTunnelStack(pipe *l3Pipe, localIPs, allowedIPs []netip.Prefix, dns []netip.Addr, log logger.Logger) (*tunnelStack, error) {
+func newTunnelStack(pipe *l3Pipe, localIPs []netip.Prefix, dns []netip.Addr, log logger.Logger) (*tunnelStack, error) {
 	opts := stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4},
@@ -72,7 +72,11 @@ func newTunnelStack(pipe *l3Pipe, localIPs, allowedIPs []netip.Prefix, dns []net
 	s.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: stackNIC})
 	s.AddRoute(tcpip.Route{Destination: header.IPv6EmptySubnet, NIC: stackNIC})
 
-	nets := append(append([]netip.Prefix{}, localIPs...), allowedIPs...)
+	// Loop guard: only this peer's own tunnel addresses. allowedIPs must NOT
+	// be blacklisted — the default 0.0.0.0/0 would block every relay target,
+	// and relay targets are always code-built loopback/LAN addresses that
+	// cannot re-enter the tunnel (LAN dials bind the physical interface).
+	nets := append([]netip.Prefix{}, localIPs...)
 	r := &relayHandler{log: log, localNets: nets, ifce: primaryInterface}
 
 	tcpF := tcp.NewForwarder(s, 0, relayMaxInFlight, func(req *tcp.ForwarderRequest) {

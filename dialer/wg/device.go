@@ -108,7 +108,7 @@ func newDevice(ctx context.Context, md metadata, log logger.Logger, mark int) (*
 	tunDev.start()
 
 	pipe := &l3Pipe{dev: tunDev, addrs: md.localIPs}
-	ts, err := newTunnelStack(pipe, md.localIPs, md.allowedIPs, md.dns, log)
+	ts, err := newTunnelStack(pipe, md.localIPs, md.dns, log)
 	if err != nil {
 		dev.Close()
 		return nil, fmt.Errorf("wg: create stack: %w", err)
