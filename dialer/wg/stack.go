@@ -76,24 +76,35 @@ func newTunnelStack(pipe *l3Pipe, localIPs, allowedIPs []netip.Prefix, dns []net
 	r := &relayHandler{log: log, localNets: nets, ifce: primaryInterface}
 
 	tcpF := tcp.NewForwarder(s, 0, relayMaxInFlight, func(req *tcp.ForwarderRequest) {
-		var wq waiter.Queue
-		tcpEP, err := req.CreateEndpoint(&wq)
+		port := req.ID().LocalPort // Complete() releases the segment: read ID first
+		// Dial the local target before completing the handshake, so a refusal
+		// reaches the peer as RST at connect time instead of a post-connect FIN.
+		remote, err := r.dialTarget(context.Background(), "tcp", port)
 		if err != nil {
-			req.Complete(true) // RST: the peer must not wait
+			r.log.Debugf("wg: inbound relay tcp/%d: %v", port, err)
+			req.Complete(true)
+			return
+		}
+		var wq waiter.Queue
+		tcpEP, tcpErr := req.CreateEndpoint(&wq)
+		if tcpErr != nil {
+			remote.Close()
+			req.Complete(true)
 			return
 		}
 		req.Complete(false) // finish the handshake
-		go r.relayTCP(context.Background(), gonet.NewTCPConn(&wq, tcpEP), req.ID().LocalPort)
+		go copyBoth(gonet.NewTCPConn(&wq, tcpEP), remote)
 	})
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpF.HandlePacket)
 
 	udpF := udp.NewForwarder(s, func(req *udp.ForwarderRequest) {
+		port := req.ID().LocalPort
 		var wq waiter.Queue
 		udpEP, err := req.CreateEndpoint(&wq)
 		if err != nil {
 			return
 		}
-		go r.relayUDP(context.Background(), gonet.NewUDPConn(&wq, udpEP), req.ID().LocalPort)
+		go r.relayUDP(context.Background(), gonet.NewUDPConn(&wq, udpEP), port)
 	})
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, udpF.HandlePacket)
 
