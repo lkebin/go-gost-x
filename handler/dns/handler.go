@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-gost/core/bypass"
@@ -37,6 +38,22 @@ import (
 // defaultNameserver is the fallback DNS resolver address used when no exchangers are configured.
 const defaultNameserver = "udp://127.0.0.1:53"
 
+// maxConcurrentExchanges bounds in-flight upstream DNS exchanges. A restart or
+// network wake makes every app re-resolve at once; unbounded exchanges pile up
+// goroutines and buffers and spike the extension past its memory budget.
+// Over-limit queries fail fast (SERVFAIL) instead of queueing: clients retry,
+// and blocking live traffic to hold a backlog would defeat the purpose.
+const maxConcurrentExchanges = 16
+
+// ErrExchangeBusy is returned when the exchange gate is full.
+var ErrExchangeBusy = errors.New("dns: too many concurrent exchanges")
+
+var exchangeInflight atomic.Int64
+
+// InflightExchanges reports the current number of in-flight upstream DNS
+// exchanges across handler instances, for memory-pressure metrics.
+func InflightExchanges() int64 { return exchangeInflight.Load() }
+
 func init() {
 	registry.HandlerRegistry().Register("dns", NewHandler)
 }
@@ -49,6 +66,7 @@ type dnsHandler struct {
 	md         metadata
 	options    handler.Options
 	recorder   recorder.RecorderObject
+	exchangeSem chan struct{}
 }
 
 // NewHandler creates a DNS handler that resolves DNS queries using configured
@@ -62,6 +80,7 @@ func NewHandler(opts ...handler.Option) handler.Handler {
 	return &dnsHandler{
 		options:    options,
 		exchangers: make(map[string]exchanger.Exchanger),
+		exchangeSem: make(chan struct{}, maxConcurrentExchanges),
 	}
 }
 
@@ -389,13 +408,37 @@ func (h *dnsHandler) request(ctx context.Context, msg []byte, ro *xrecorder.Hand
 	mr, err := h.exchange(ictx.ContextWithBuffer(ctx, &buf), ex, &mq)
 	ro.Route = buf.String()
 	if err != nil {
-		return nil, err
+		reply, rerr := exchangeErrorReply(&mq, err)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return h.packResponse(reply)
 	}
 
 	return h.packResponse(mr)
 }
 
+// exchangeErrorReply maps a full exchange gate to a SERVFAIL response so the
+// client retries quickly instead of waiting out a timeout; other errors pass
+// through unchanged.
+func exchangeErrorReply(mq *dns.Msg, err error) (*dns.Msg, error) {
+	if errors.Is(err, ErrExchangeBusy) {
+		resp := new(dns.Msg)
+		resp.SetRcode(mq, dns.RcodeServerFailure)
+		return resp, nil
+	}
+	return nil, err
+}
+
 func (h *dnsHandler) exchange(ctx context.Context, ex exchanger.Exchanger, mq *dns.Msg) (*dns.Msg, error) {
+	select {
+	case h.exchangeSem <- struct{}{}:
+		exchangeInflight.Add(1)
+		defer func() { <-h.exchangeSem; exchangeInflight.Add(-1) }()
+	default:
+		return nil, ErrExchangeBusy
+	}
+
 	b := bufpool.Get(h.md.bufferSize)
 	defer bufpool.Put(b)
 

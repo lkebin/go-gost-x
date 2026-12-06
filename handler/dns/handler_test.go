@@ -145,6 +145,7 @@ func newTestHandler(opts ...handler.Option) *dnsHandler {
 	return &dnsHandler{
 		options:    options,
 		exchangers: make(map[string]exchanger.Exchanger),
+		exchangeSem: make(chan struct{}, maxConcurrentExchanges),
 	}
 }
 
