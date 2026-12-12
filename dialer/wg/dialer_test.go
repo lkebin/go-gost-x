@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-gost/core/dialer"
 	"github.com/go-gost/core/logger"
@@ -17,11 +18,28 @@ import (
 
 func newTestDialer(t *testing.T) *wgDialer {
 	t.Helper()
-	d := NewDialer(dialer.LoggerOption(xlogger.Nop())).(*wgDialer)
+	// No Init here: Init eagerly creates the device, so callers must install
+	// their device factory (withDeviceFunc) BEFORE calling initTestDialer.
+	return NewDialer(dialer.LoggerOption(xlogger.Nop())).(*wgDialer)
+}
+
+func initTestDialer(t *testing.T, d *wgDialer) {
+	t.Helper()
 	if err := d.Init(xmetadata.NewMetadata(validRaw())); err != nil {
 		t.Fatalf("init: %v", err)
 	}
-	return d
+}
+
+// waitForCalls polls until the factory has been called at least n times.
+func waitForCalls(t *testing.T, calls *int32, n int32) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for atomic.LoadInt32(calls) < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("factory called %d times, want >= %d", atomic.LoadInt32(calls), n)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // withDeviceFunc substitutes the device factory for the duration of a test.
@@ -41,6 +59,8 @@ func TestDialerCreatesDeviceOnce(t *testing.T) {
 		atomic.AddInt32(&calls, 1)
 		return &wgDevice{}, nil
 	})
+	initTestDialer(t, d)
+	waitForCalls(t, &calls, 1)
 
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
@@ -68,6 +88,8 @@ func TestDialerCloseIdempotentAndDialAfterClose(t *testing.T) {
 		atomic.AddInt32(&calls, 1)
 		return &wgDevice{}, nil
 	})
+	initTestDialer(t, d)
+	waitForCalls(t, &calls, 1)
 
 	if _, err := d.Dial(context.Background(), ""); err != nil {
 		t.Fatal(err)
@@ -91,17 +113,51 @@ func TestDialerDialErrorNotCached(t *testing.T) {
 
 	var calls int32
 	withDeviceFunc(t, func(ctx context.Context, md metadata, log logger.Logger, mark int) (*wgDevice, error) {
-		if atomic.AddInt32(&calls, 1) == 1 {
+		// Call 1 is the eager Init attempt, call 2 the first Dial: both fail.
+		if atomic.AddInt32(&calls, 1) <= 2 {
 			return nil, errors.New("boom")
 		}
 		return &wgDevice{}, nil
 	})
+	initTestDialer(t, d)
+	waitForCalls(t, &calls, 1)
 
 	if _, err := d.Dial(context.Background(), ""); err == nil {
 		t.Fatal("expected error")
 	}
 	if _, err := d.Dial(context.Background(), ""); err != nil {
 		t.Fatalf("second dial must retry: %v", err)
+	}
+}
+
+// Inbound relay requires the device online without prior outbound traffic:
+// Init must eagerly create it.
+func TestInitEagerlyCreatesDevice(t *testing.T) {
+	d := newTestDialer(t)
+	var calls int32
+	withDeviceFunc(t, func(ctx context.Context, md metadata, log logger.Logger, mark int) (*wgDevice, error) {
+		atomic.AddInt32(&calls, 1)
+		return &wgDevice{}, nil
+	})
+	initTestDialer(t, d)
+	waitForCalls(t, &calls, 1)
+}
+
+// Eager failure (e.g. DNS not ready at config load) must not poison the
+// dialer: the first Dial retries lazily.
+func TestInitEagerFailureFallsBackToLazy(t *testing.T) {
+	d := newTestDialer(t)
+	var calls int32
+	withDeviceFunc(t, func(ctx context.Context, md metadata, log logger.Logger, mark int) (*wgDevice, error) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			return nil, errors.New("dns not ready")
+		}
+		return &wgDevice{}, nil
+	})
+	initTestDialer(t, d)
+	waitForCalls(t, &calls, 1)
+	if _, err := d.Dial(context.Background(), ""); err != nil {
+		t.Fatalf("dial after eager failure: %v", err)
 	}
 }
 

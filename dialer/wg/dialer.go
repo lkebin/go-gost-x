@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/go-gost/core/dialer"
 	"github.com/go-gost/core/logger"
@@ -50,7 +51,31 @@ func NewDialer(opts ...dialer.Option) dialer.Dialer {
 }
 
 func (d *wgDialer) Init(md md.Metadata) error {
-	return d.parseMetadata(md)
+	if err := d.parseMetadata(md); err != nil {
+		return err
+	}
+	// Bring the device up eagerly so the inbound relay is reachable without
+	// prior outbound traffic (otherwise the device only exists after the first
+	// Dial, and the peer is offline on the WG network until then).
+	// Async + best effort: config load must not block on DNS/network; on
+	// failure the first Dial retries lazily.
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		dev, err := d.device(ctx, dialer.DialOptions{})
+		if err != nil {
+			d.logger.Warnf("wg: eager start failed (will retry on first dial): %v", err)
+			return
+		}
+		// If Close raced us, it already closed and dropped this device.
+		d.mu.Lock()
+		orphan := d.dev != dev
+		d.mu.Unlock()
+		if orphan {
+			dev.Close()
+		}
+	}()
+	return nil
 }
 
 // Dial returns a tunnel handle. The WireGuard device is created on first use
