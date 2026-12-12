@@ -147,6 +147,38 @@ func TestContains_StripsPort(t *testing.T) {
 	assert.True(t, b.Contains(context.Background(), "tcp", "192.168.1.1:8080"))
 }
 
+// TestContains_HostOption pins the host a caller passes beside an already
+// resolved address. A rule naming a domain (".example.com" matches the apex and
+// its subdomains) has to decide the flow even when the dial address is an IP:
+// the hop selector resolves the target before it consults the rule, so the
+// address alone can no longer carry the name the rule was written with.
+func TestContains_HostOption(t *testing.T) {
+	tests := []struct {
+		name      string
+		whitelist bool
+		matchers  []string
+		addr      string
+		host      string
+		want      bool
+	}{
+		{"whitelist suffix rule matches the host", true, []string{".home.pi"}, "192.168.100.200:80", "ai.home.pi:80", false},
+		{"whitelist exact rule matches the host", true, []string{"ai.home.pi"}, "192.168.100.200:80", "ai.home.pi:80", false},
+		{"whitelist rule with a port matches the host", true, []string{".home.pi:80"}, "192.168.100.200:80", "ai.home.pi:80", false},
+		{"whitelist rule matches neither", true, []string{".home.pi"}, "203.0.113.9:80", "example.com:80", true},
+		{"whitelist keeps the address decision without a host", true, []string{".home.pi"}, "192.168.100.200:80", "", true},
+		{"blacklist rule matches the host", false, []string{".home.pi"}, "192.168.100.200:80", "ai.home.pi:80", true},
+		{"blacklist rule matches neither", false, []string{".home.pi"}, "192.168.100.200:80", "example.com:80", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newSyncedBypass(WhitelistOption(tt.whitelist), MatchersOption(tt.matchers))
+			defer b.Close()
+
+			assert.Equal(t, tt.want, b.Contains(context.Background(), "tcp", tt.addr, bypass.WithHostOption(tt.host)))
+		})
+	}
+}
+
 func TestContains_CIDRMatch(t *testing.T) {
 	b := newSyncedBypass(MatchersOption([]string{"10.0.0.0/8"}))
 	defer b.Close()
@@ -212,6 +244,30 @@ func TestContains_WildcardWithPort(t *testing.T) {
 
 	assert.True(t, b.Contains(context.Background(), "tcp", "foo.example.com:8080"))
 	assert.False(t, b.Contains(context.Background(), "tcp", "foo.example.com:9090"))
+}
+
+func TestContains_DomainTrailingDotEquivalent(t *testing.T) {
+	tests := []struct {
+		name    string
+		pattern string
+		addr    string
+	}{
+		{name: "undotted item", pattern: "example.com", addr: "example.com."},
+		{name: "dotted item", pattern: "example.com.", addr: "example.com"},
+		{name: "undotted item with port", pattern: "example.com:443", addr: "example.com.:443"},
+		{name: "dotted item with port", pattern: "example.com.:443", addr: "example.com:443"},
+		{name: "undotted wildcard", pattern: "*.example.com", addr: "www.example.com."},
+		{name: "dotted wildcard", pattern: "*.example.com.", addr: "www.example.com"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newSyncedBypass(MatchersOption([]string{tt.pattern}))
+			defer b.Close()
+
+			assert.True(t, b.Contains(context.Background(), "tcp", tt.addr))
+		})
+	}
 }
 
 // --- IsWhitelist tests ---
@@ -452,7 +508,7 @@ func TestLoad_FileLoaderWithListError(t *testing.T) {
 		logger: xlogger.Nop(),
 	}
 	patterns, err := lb.load(context.Background())
-	assert.NoError(t, err)
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	assert.Nil(t, patterns)
 }
 
@@ -464,7 +520,7 @@ func TestLoad_FileLoaderWithLoadError(t *testing.T) {
 		logger: xlogger.Nop(),
 	}
 	patterns, err := lb.load(context.Background())
-	assert.NoError(t, err)
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	assert.Nil(t, patterns)
 }
 
@@ -476,7 +532,7 @@ func TestLoad_RedisLoaderWithListError(t *testing.T) {
 		logger: xlogger.Nop(),
 	}
 	patterns, err := lb.load(context.Background())
-	assert.NoError(t, err)
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	assert.Nil(t, patterns)
 }
 
@@ -488,7 +544,7 @@ func TestLoad_RedisLoaderWithLoadError(t *testing.T) {
 		logger: xlogger.Nop(),
 	}
 	patterns, err := lb.load(context.Background())
-	assert.NoError(t, err)
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	assert.Nil(t, patterns)
 }
 
@@ -500,7 +556,7 @@ func TestLoad_HTTPLoaderError(t *testing.T) {
 		logger: xlogger.Nop(),
 	}
 	patterns, err := lb.load(context.Background())
-	assert.NoError(t, err)
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	assert.Nil(t, patterns)
 }
 
@@ -667,6 +723,20 @@ func TestBypassGroup_IsWhitelist(t *testing.T) {
 	assert.False(t, g.IsWhitelist())
 }
 
+// gost#899: in whitelist mode a domain-only allowlist must not reject the
+// destination IP before sniffing runs (the sniffer checks the sniffed host).
+func TestBypassGroup_WhitelistDomainNoMatch(t *testing.T) {
+	g := BypassGroup(
+		NewBypass(
+			WhitelistOption(true),
+			MatchersOption([]string{"example.com"}),
+			LoggerOption(xlogger.Nop()),
+		),
+	)
+	assert.True(t, g.Contains(context.Background(), "tcp", "93.184.216.34:443"))
+	assert.False(t, g.Contains(context.Background(), "tcp", "example.com:443"))
+}
+
 // --- NewBypass reload error in background ---
 
 func TestNewBypass_ReloadError(t *testing.T) {
@@ -751,7 +821,40 @@ func TestContains_NetworkMatch_WhitelistBypass(t *testing.T) {
 	assert.True(t, b.Contains(context.Background(), "udp", "10.0.0.1"))
 }
 
-func TestContains_NetworkMismatch_ReturnsFalse(t *testing.T) {
+func TestContains_WhitelistNegatesCombinedMatch(t *testing.T) {
+	tests := []struct {
+		name      string
+		whitelist bool
+		network   string
+		addr      string
+		wantProxy bool
+	}{
+		{name: "blacklist both match", network: "tcp", addr: "192.168.1.1", wantProxy: false},
+		{name: "blacklist network fails", network: "udp", addr: "192.168.1.1", wantProxy: true},
+		{name: "blacklist matcher fails", network: "tcp", addr: "10.0.0.1", wantProxy: true},
+		{name: "blacklist both fail", network: "udp", addr: "10.0.0.1", wantProxy: true},
+		{name: "whitelist both match", whitelist: true, network: "tcp", addr: "192.168.1.1", wantProxy: true},
+		{name: "whitelist network fails", whitelist: true, network: "udp", addr: "192.168.1.1", wantProxy: false},
+		{name: "whitelist matcher fails", whitelist: true, network: "tcp", addr: "10.0.0.1", wantProxy: false},
+		{name: "whitelist both fail", whitelist: true, network: "udp", addr: "10.0.0.1", wantProxy: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newSyncedBypass(
+				WhitelistOption(tt.whitelist),
+				NetworkOption("tcp"),
+				MatchersOption([]string{"192.168.1.1"}),
+			)
+			defer b.Close()
+
+			gotProxy := !b.Contains(context.Background(), tt.network, tt.addr)
+			assert.Equal(t, tt.wantProxy, gotProxy)
+		})
+	}
+}
+
+func TestContains_NetworkMismatch_BlacklistReturnsFalse(t *testing.T) {
 	b := newSyncedBypass(
 		NetworkOption("tcp"),
 		MatchersOption([]string{"192.168.1.1"}),
@@ -775,7 +878,7 @@ func TestContains_NetworkMismatch_EmptyAddr(t *testing.T) {
 	assert.False(t, b.Contains(context.Background(), "tcp", ""))
 }
 
-func TestContains_NetworkMismatch_WhitelistReturnsFalse(t *testing.T) {
+func TestContains_NetworkMismatch_WhitelistBypasses(t *testing.T) {
 	b := newSyncedBypass(
 		WhitelistOption(true),
 		NetworkOption("tcp"),
@@ -783,9 +886,9 @@ func TestContains_NetworkMismatch_WhitelistReturnsFalse(t *testing.T) {
 	)
 	defer b.Close()
 
-	// Network does not match → bypass returns false even in whitelist mode
-	assert.False(t, b.Contains(context.Background(), "udp", "10.0.0.1"))
-	assert.False(t, b.Contains(context.Background(), "udp", "192.168.1.1"))
+	// Network fails the combined predicate, then whitelist mode negates it.
+	assert.True(t, b.Contains(context.Background(), "udp", "10.0.0.1"))
+	assert.True(t, b.Contains(context.Background(), "udp", "192.168.1.1"))
 }
 
 func TestContains_PatternSetPassesThroughNetworkFilter(t *testing.T) {
@@ -832,15 +935,15 @@ func TestNetworkOnly_Whitelist_ProxiesMatchingNetwork(t *testing.T) {
 	assert.False(t, b.Contains(context.Background(), "tcp", "10.0.0.1"))
 }
 
-func TestNetworkOnly_Whitelist_NonMatchingNotAffected(t *testing.T) {
+func TestNetworkOnly_Whitelist_NonMatchingBypasses(t *testing.T) {
 	b := newSyncedBypass(
 		WhitelistOption(true),
 		NetworkOption("tcp"),
 	)
 	defer b.Close()
 
-	// network: tcp 是作用域限定，非 TCP 流量不受影响
-	assert.False(t, b.Contains(context.Background(), "udp", "192.168.1.1"))
+	// The network predicate fails, then whitelist mode negates it.
+	assert.True(t, b.Contains(context.Background(), "udp", "192.168.1.1"))
 }
 
 func TestNetworkOnly_NoNetwork_BehavesAsBefore(t *testing.T) {
@@ -850,6 +953,16 @@ func TestNetworkOnly_NoNetwork_BehavesAsBefore(t *testing.T) {
 	// No network configured, no matchers → never bypass
 	assert.False(t, b.Contains(context.Background(), "tcp", "192.168.1.1"))
 	assert.False(t, b.Contains(context.Background(), "udp", "192.168.1.1"))
+}
+
+func TestNetworkOnly_NoNetwork_WhitelistBypassesAll(t *testing.T) {
+	b := newSyncedBypass(WhitelistOption(true))
+	defer b.Close()
+
+	// No predicates → base match is false, whitelist negates it → bypass all.
+	// This flipped from proxy-all before #129; lock in the new behavior.
+	assert.True(t, b.Contains(context.Background(), "tcp", "192.168.1.1"))
+	assert.True(t, b.Contains(context.Background(), "udp", "192.168.1.1"))
 }
 
 func TestNetworkOnly_EmptyAddr_ReturnsFalse(t *testing.T) {
@@ -1257,4 +1370,117 @@ func TestContains_WhitelistHostDomainMatch(t *testing.T) {
 	// Domain does not match -> bypass (Contains true).
 	assert.True(t, b.Contains(context.Background(), "tcp", "1.1.1.1",
 		bypass.WithHostOption("foo.other.com")))
+
+}
+
+// --- Reload empty & error preservation tests (issue #157) ---
+
+func TestReload_NonEmptyToEmpty_Whitelist(t *testing.T) {
+	fl := &mockLoader{data: "allowed.example\n"}
+	b := &localBypass{
+		options: options{
+			whitelist:  true,
+			fileLoader: fl,
+		},
+		logger: xlogger.Nop(),
+	}
+	require.NoError(t, b.reload(context.Background()))
+
+	// Allowed host passes through proxy (Contains == false in whitelist mode).
+	assert.False(t, b.Contains(context.Background(), "tcp", "allowed.example:443"))
+	assert.True(t, b.Contains(context.Background(), "tcp", "other.example:443"))
+
+	// Empty the file and reload: previously allowed host must now be bypassed/denied.
+	fl.data = ""
+	require.NoError(t, b.reload(context.Background()))
+	assert.True(t, b.Contains(context.Background(), "tcp", "allowed.example:443"))
+	assert.True(t, b.Contains(context.Background(), "tcp", "other.example:443"))
+}
+
+func TestReload_NonEmptyToEmpty_Blacklist(t *testing.T) {
+	fl := &mockLoader{data: "bypass.example\n"}
+	b := &localBypass{
+		options: options{
+			fileLoader: fl,
+		},
+		logger: xlogger.Nop(),
+	}
+	require.NoError(t, b.reload(context.Background()))
+
+	assert.True(t, b.Contains(context.Background(), "tcp", "bypass.example:443"))
+
+	fl.data = ""
+	require.NoError(t, b.reload(context.Background()))
+	assert.False(t, b.Contains(context.Background(), "tcp", "bypass.example:443"))
+}
+
+func TestReload_NonEmptyToEmpty_WithNetworkOption(t *testing.T) {
+	fl := &mockLoader{data: "allowed.example\n"}
+	b := &localBypass{
+		options: options{
+			network:    "tcp",
+			whitelist:  true,
+			fileLoader: fl,
+		},
+		logger: xlogger.Nop(),
+	}
+	require.NoError(t, b.reload(context.Background()))
+
+	assert.False(t, b.Contains(context.Background(), "tcp", "allowed.example:443"))
+	assert.True(t, b.Contains(context.Background(), "tcp", "other.example:443"))
+
+	// Emptying the loader must NOT fall back to network-only matching.
+	fl.data = ""
+	require.NoError(t, b.reload(context.Background()))
+	assert.True(t, b.Contains(context.Background(), "tcp", "allowed.example:443"))
+	assert.True(t, b.Contains(context.Background(), "tcp", "other.example:443"))
+}
+
+func TestReload_LoaderError_KeepsPreviousPatterns(t *testing.T) {
+	fl := &mockLoader{data: "allowed.example\n"}
+	b := &localBypass{
+		options: options{
+			whitelist:  true,
+			fileLoader: fl,
+		},
+		logger: xlogger.Nop(),
+	}
+	require.NoError(t, b.reload(context.Background()))
+
+	assert.False(t, b.Contains(context.Background(), "tcp", "allowed.example:443"))
+
+	// Transient loader failure must preserve existing patterns.
+	fl.data = ""
+	fl.loadErr = io.ErrUnexpectedEOF
+	assert.ErrorIs(t, b.reload(context.Background()), io.ErrUnexpectedEOF)
+	assert.False(t, b.Contains(context.Background(), "tcp", "allowed.example:443"))
+
+	// Once the loader recovers with an empty file, patterns are cleared.
+	fl.loadErr = nil
+	require.NoError(t, b.reload(context.Background()))
+	assert.True(t, b.Contains(context.Background(), "tcp", "allowed.example:443"))
+}
+
+func TestReload_PartialLoaderError_KeepsPreviousPatterns(t *testing.T) {
+	fl := &mockLoader{data: "file.example\n"}
+	hl := &mockLoader{data: "http.example\n"}
+	b := &localBypass{
+		options: options{
+			whitelist:  true,
+			fileLoader: fl,
+			httpLoader: hl,
+		},
+		logger: xlogger.Nop(),
+	}
+	require.NoError(t, b.reload(context.Background()))
+
+	assert.False(t, b.Contains(context.Background(), "tcp", "file.example:443"))
+	assert.False(t, b.Contains(context.Background(), "tcp", "http.example:443"))
+
+	// If one loader fails, keep the previous pattern set intact.
+	fl.data = ""
+	hl.loadErr = io.ErrUnexpectedEOF
+	assert.ErrorIs(t, b.reload(context.Background()), io.ErrUnexpectedEOF)
+	assert.False(t, b.Contains(context.Background(), "tcp", "file.example:443"))
+	assert.False(t, b.Contains(context.Background(), "tcp", "http.example:443"))
 }

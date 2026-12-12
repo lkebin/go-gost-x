@@ -7,11 +7,24 @@ import (
 	"hash/crc32"
 	"net"
 	"net/http"
+	"regexp"
 	"strings"
 
-	"github.com/asaskevich/govalidator"
 	"golang.org/x/net/http/httpguts"
 )
+
+// isDNSName reports whether host is a valid DNS name. It mirrors
+// govalidator.IsDNSName (which was removed as a dependency): IP literals and
+// empty hosts are not DNS names, the dot-stripped length is capped at 255,
+// and each dot-separated label follows RFC-ish [A-Za-z0-9_-] rules.
+func isDNSName(host string) bool {
+	if host == "" || len(strings.ReplaceAll(host, ".", "")) > 255 {
+		return false
+	}
+	return net.ParseIP(host) == nil && dnsNameRE.MatchString(host)
+}
+
+var dnsNameRE = regexp.MustCompile(`^([a-zA-Z0-9_]{1}[a-zA-Z0-9_-]{0,62}){1}(\.[a-zA-Z0-9_]{1}[a-zA-Z0-9_-]{0,62})*[\._]?$`)
 
 // decodeServerName decodes a GOST v2 Gost-Target / X-Gost-Target header
 // value. The encoding is: base64(CRC32(hostname) + base64(hostname)).
@@ -94,6 +107,20 @@ type NormalizedRequest struct {
 	Addr    string // host:port (default port appended when absent)
 }
 
+// setRequestHost applies a GOST v2 target-header override consistently. It
+// updates req.Host (used by bypass checks, logging, and recorder state) and
+// req.URL.Host (used by http.Transport to select the connection destination)
+// so that policy evaluation and upstream dialing resolve to the same
+// authority. Otherwise a target header could authorize one host while the
+// transport connects to the absolute-URL host.
+func setRequestHost(req *http.Request, host string) {
+	req.Host = host
+	if req.URL.Scheme == "" {
+		req.URL.Scheme = "http"
+	}
+	req.URL.Host = host
+}
+
 // normalizeRequest extracts the target address and network from an HTTP
 // request. It infers the URL scheme when absent, decodes GOST v2
 // compatibility headers (Gost-Target, X-Gost-Target), detects the
@@ -108,7 +135,7 @@ func normalizeRequest(req *http.Request) *NormalizedRequest {
 		if h, _, err := net.SplitHostPort(host); err == nil {
 			host = h
 		}
-		if govalidator.IsDNSName(host) || net.ParseIP(host) != nil {
+		if isDNSName(host) || net.ParseIP(host) != nil {
 			req.URL.Scheme = "http"
 		}
 	}
@@ -120,12 +147,12 @@ func normalizeRequest(req *http.Request) *NormalizedRequest {
 
 	if v := req.Header.Get("Gost-Target"); v != "" {
 		if h, err := decodeServerName(v); err == nil {
-			req.Host = h
+			setRequestHost(req, h)
 		}
 	}
 	if v := req.Header.Get("X-Gost-Target"); v != "" {
 		if h, err := decodeServerName(v); err == nil {
-			req.Host = h
+			setRequestHost(req, h)
 		}
 	}
 

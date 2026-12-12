@@ -6,6 +6,9 @@
 package loader
 
 import (
+	"fmt"
+	"strings"
+
 	"github.com/go-gost/core/admission"
 	"github.com/go-gost/core/auth"
 	"github.com/go-gost/core/bypass"
@@ -38,6 +41,7 @@ import (
 	limiter_parser "github.com/go-gost/x/config/parsing/limiter"
 	logger_parser "github.com/go-gost/x/config/parsing/logger"
 	observer_parser "github.com/go-gost/x/config/parsing/observer"
+	p2p_parser "github.com/go-gost/x/config/parsing/p2p"
 	quota_parser "github.com/go-gost/x/config/parsing/quota"
 	recorder_parser "github.com/go-gost/x/config/parsing/recorder"
 	resolver_parser "github.com/go-gost/x/config/parsing/resolver"
@@ -45,8 +49,10 @@ import (
 	router_parser "github.com/go-gost/x/config/parsing/router"
 	sd_parser "github.com/go-gost/x/config/parsing/sd"
 	service_parser "github.com/go-gost/x/config/parsing/service"
+	"github.com/go-gost/x/dashboard"
 	quota "github.com/go-gost/x/limiter/quota"
 	xlogger "github.com/go-gost/x/logger"
+	xp2p "github.com/go-gost/x/p2p"
 	"github.com/go-gost/x/registry"
 )
 
@@ -148,7 +154,11 @@ func register(cfg *config.Config) error {
 	{
 		var entries []named[auth.Authenticator]
 		for _, c := range cfg.Authers {
-			entries = append(entries, named[auth.Authenticator]{c.Name, auth_parser.ParseAuther(c)})
+			a, err := auth_parser.ParseAutherWithError(c)
+			if err != nil {
+				return err
+			}
+			entries = append(entries, named[auth.Authenticator]{c.Name, dashboard.WrapAuther(c.Name, a)})
 		}
 		if err := registerGroup(entries, registry.AutherRegistry()); err != nil {
 			return err
@@ -158,7 +168,7 @@ func register(cfg *config.Config) error {
 	{
 		var entries []named[admission.Admission]
 		for _, c := range cfg.Admissions {
-			entries = append(entries, named[admission.Admission]{c.Name, admission_parser.ParseAdmission(c)})
+			entries = append(entries, named[admission.Admission]{c.Name, dashboard.WrapAdmission(c.Name, admission_parser.ParseAdmission(c))})
 		}
 		if err := registerGroup(entries, registry.AdmissionRegistry()); err != nil {
 			return err
@@ -168,7 +178,7 @@ func register(cfg *config.Config) error {
 	{
 		var entries []named[bypass.Bypass]
 		for _, c := range cfg.Bypasses {
-			entries = append(entries, named[bypass.Bypass]{c.Name, bypass_parser.ParseBypass(c)})
+			entries = append(entries, named[bypass.Bypass]{c.Name, dashboard.WrapBypass(c.Name, bypass_parser.ParseBypass(c))})
 		}
 		if err := registerGroup(entries, registry.BypassRegistry()); err != nil {
 			return err
@@ -182,7 +192,7 @@ func register(cfg *config.Config) error {
 			if err != nil {
 				return err
 			}
-			entries = append(entries, named[resolver.Resolver]{c.Name, r})
+			entries = append(entries, named[resolver.Resolver]{c.Name, dashboard.WrapResolver(c.Name, r)})
 		}
 		if err := registerGroup(entries, registry.ResolverRegistry()); err != nil {
 			return err
@@ -192,7 +202,7 @@ func register(cfg *config.Config) error {
 	{
 		var entries []named[hosts.HostMapper]
 		for _, c := range cfg.Hosts {
-			entries = append(entries, named[hosts.HostMapper]{c.Name, hosts_parser.ParseHostMapper(c)})
+			entries = append(entries, named[hosts.HostMapper]{c.Name, dashboard.WrapHosts(c.Name, hosts_parser.ParseHostMapper(c))})
 		}
 		if err := registerGroup(entries, registry.HostsRegistry()); err != nil {
 			return err
@@ -260,6 +270,16 @@ func register(cfg *config.Config) error {
 	}
 
 	{
+		var entries []named[xp2p.Tunnel]
+		for _, c := range cfg.P2Ps {
+			entries = append(entries, named[xp2p.Tunnel]{c.Name, p2p_parser.ParseP2P(c)})
+		}
+		if err := registerGroup(entries, registry.P2PRegistry()); err != nil {
+			return err
+		}
+	}
+
+	{
 		var entries []named[cache.Cache]
 		for _, c := range cfg.Caches {
 			entries = append(entries, named[cache.Cache]{c.Name, cache_parser.ParseCache(c)})
@@ -272,7 +292,7 @@ func register(cfg *config.Config) error {
 	{
 		var entries []named[traffic.TrafficLimiter]
 		for _, c := range cfg.Limiters {
-			entries = append(entries, named[traffic.TrafficLimiter]{c.Name, limiter_parser.ParseTrafficLimiter(c)})
+			entries = append(entries, named[traffic.TrafficLimiter]{c.Name, dashboard.WrapTrafficLimiter(c.Name, limiter_parser.ParseTrafficLimiter(c))})
 		}
 		if err := registerGroup(entries, registry.TrafficLimiterRegistry()); err != nil {
 			return err
@@ -292,7 +312,7 @@ func register(cfg *config.Config) error {
 	{
 		var entries []named[conn.ConnLimiter]
 		for _, c := range cfg.CLimiters {
-			entries = append(entries, named[conn.ConnLimiter]{c.Name, limiter_parser.ParseConnLimiter(c)})
+			entries = append(entries, named[conn.ConnLimiter]{c.Name, dashboard.WrapConnLimiter(c.Name, limiter_parser.ParseConnLimiter(c))})
 		}
 		if err := registerGroup(entries, registry.ConnLimiterRegistry()); err != nil {
 			return err
@@ -302,14 +322,33 @@ func register(cfg *config.Config) error {
 	{
 		var entries []named[rate.RateLimiter]
 		for _, c := range cfg.RLimiters {
-			entries = append(entries, named[rate.RateLimiter]{c.Name, limiter_parser.ParseRateLimiter(c)})
+			entries = append(entries, named[rate.RateLimiter]{c.Name, dashboard.WrapRateLimiter(c.Name, limiter_parser.ParseRateLimiter(c))})
 		}
 		if err := registerGroup(entries, registry.RateLimiterRegistry()); err != nil {
 			return err
 		}
 	}
 
-	// --- hops (references bypasses, resolvers, hosts from registries) ---
+	// --- nodes (definitions referenced by hops) ---
+
+	{
+		var entries []named[*config.NodeConfig]
+		for _, c := range cfg.Nodes {
+			if c == nil {
+				continue
+			}
+			c.Name = strings.TrimSpace(c.Name)
+			if c.Name == "" {
+				return fmt.Errorf("global node name is required")
+			}
+			entries = append(entries, named[*config.NodeConfig]{c.Name, c})
+		}
+		if err := registerGroup(entries, registry.NodeRegistry()); err != nil {
+			return err
+		}
+	}
+
+	// --- hops (references nodes, bypasses, resolvers, hosts from registries) ---
 
 	{
 		var entries []named[hop.Hop]

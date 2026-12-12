@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"sync"
+	"net/netip"
+	"os"
 	"time"
 
-	"github.com/go-gost/core/chain"
 	"github.com/go-gost/core/handler"
 	"github.com/go-gost/core/hop"
 	md "github.com/go-gost/core/metadata"
@@ -30,7 +30,7 @@ func init() {
 
 type tunHandler struct {
 	hop     hop.Hop
-	routes  sync.Map
+	router  *peerTable
 	md      metadata
 	options handler.Options
 }
@@ -51,7 +51,25 @@ func (h *tunHandler) Init(md md.Metadata) (err error) {
 		return
 	}
 
+	// After parseMetadata, so the table's TTL is the configured keepalive
+	// period rather than the zero a pre-parse construction would give it.
+	h.router = newPeerTable(h.options.Auther, h.md.keepAlivePeriod, h.options.Service, h.options.Logger)
+
 	return
+}
+
+// SetPrefixRoutes replaces the hub's prefix table. Routes are matched
+// longest-prefix-first, and only after an exact peerTable match — a member's
+// registered /32 is unmatched authority and never displaced by a LAN route.
+//
+// It must be called after Init, which builds the router it installs into:
+// before Init there is no table to install into, and the call panics.
+//
+// It is meaningless on a spoke: a spoke routes no inbound peer, so it has no
+// delivery decision for a prefix to inform, and the table it would install
+// is never consulted.
+func (h *tunHandler) SetPrefixRoutes(routes map[netip.Prefix]PrefixRoute) {
+	h.router.SetPrefixRoutes(routes)
 }
 
 // Forward implements handler.Forwarder.
@@ -88,28 +106,60 @@ func (h *tunHandler) Handle(ctx context.Context, conn net.Conn, opts ...handler.
 		}).Infof("%s >< %s", conn.RemoteAddr(), conn.LocalAddr())
 	}()
 
-	var target *chain.Node
-	if h.hop != nil {
-		target = h.hop.Select(ctx)
-	}
-	if target != nil {
+	raddr, client := h.selectTarget(ctx)
+	if client {
 		network := "udp"
-		if _, _, err := net.SplitHostPort(target.Addr); err != nil {
+		if _, _, err := net.SplitHostPort(raddr); err != nil {
 			network = "ip"
 		}
 
 		log = log.WithFields(map[string]any{
-			"dst": fmt.Sprintf("%s/%s", target.Addr, network),
+			"dst": fmt.Sprintf("%s/%s", raddr, network),
 		})
-		log.Debugf("%s >> %s", conn.RemoteAddr(), target.Addr)
+		log.Debugf("%s >> %s", conn.RemoteAddr(), raddr)
 
-		if err := h.handleClient(ctx, conn, network, target.Addr, config, log); err != nil {
-			log.Error(err)
+		if err := h.handleClient(ctx, conn, network, raddr, config, log); err != nil {
+			// A device (or connection) closed under the reader is how a stop
+			// ends, not a failure: see client.go's read loop. Anything else is
+			// a real error.
+			if errors.Is(err, os.ErrClosed) || errors.Is(err, net.ErrClosed) {
+				log.Debug(err)
+			} else {
+				log.Error(err)
+			}
 		}
 		return nil
 	}
 
 	return h.handleServer(ctx, conn, config, log)
+}
+
+// selectTarget decides the handler's mode and the address to dial.
+//
+//   - A forwarder hop (the service `forwarder:` config) selects client mode
+//     with the node's address, as before.
+//   - Without a forwarder, a chain means client mode with an empty address:
+//     the link is transparent (the connector does no dialing of its own) and
+//     the peer comes from the chain node instead — a p2p node's addr is its
+//     peer key, not a destination.
+//   - Neither means server mode.
+//
+// A chain without a forwarder used to be dead config for this handler (the
+// server branch never read it) and is now client mode, so it is logged.
+func (h *tunHandler) selectTarget(ctx context.Context) (addr string, client bool) {
+	if h.hop != nil {
+		if node := h.hop.Select(ctx); node != nil {
+			return node.Addr, true
+		}
+		return "", false
+	}
+	if h.options.Router != nil {
+		if ro := h.options.Router.Options(); ro != nil && ro.Chain != nil {
+			h.options.Logger.Warn("tun: chain without forwarder, running in client mode")
+			return "", true
+		}
+	}
+	return "", false
 }
 
 // collectFirstError drains errc (whose capacity must equal the number of

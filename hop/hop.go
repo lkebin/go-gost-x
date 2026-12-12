@@ -9,9 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -26,18 +24,28 @@ import (
 	"github.com/go-gost/x/internal/loader"
 	xlogger "github.com/go-gost/x/logger"
 	mdutil "github.com/go-gost/x/metadata/util"
+	xs "github.com/go-gost/x/selector"
 )
 
 type options struct {
-	name        string
-	nodes       []*chain.Node
-	bypass      bypass.Bypass
-	selector    selector.Selector[*chain.Node]
-	fileLoader  loader.Loader
-	redisLoader loader.Loader
-	httpLoader  loader.Loader
-	period      time.Duration
-	logger      logger.Logger
+	name     string
+	nodes    []*chain.Node
+	bypass   bypass.Bypass
+	selector selector.Selector[*chain.Node]
+	// failMaxFails / failTimeout mirror the FailFilter config used by the
+	// selector. Node selection consults them via selector.IsFailed to skip
+	// nodes currently marked failed (FailFilter itself no-ops on a single
+	// node, so the marker is checked here instead).
+	failMaxFails int
+	failTimeout  time.Duration
+	fileLoader   loader.Loader
+	redisLoader  loader.Loader
+	httpLoader   loader.Loader
+	period       time.Duration
+	logger       logger.Logger
+	// nodeDefaults are hop-level settings (resolver, hosts, interface, etc.)
+	// inherited by nodes loaded at runtime from file, Redis, or HTTP sources.
+	nodeDefaults node_parser.HopDefaults
 }
 
 // Option configures a hop.
@@ -71,6 +79,16 @@ func SelectorOption(s selector.Selector[*chain.Node]) Option {
 	}
 }
 
+// FailFilterSettingsOption sets the maxFails/failTimeout used by the hop's
+// FailFilter. The pre-selection dead-node filter consults these to decide
+// whether a node is currently marked failed.
+func FailFilterSettingsOption(maxFails int, timeout time.Duration) Option {
+	return func(o *options) {
+		o.failMaxFails = maxFails
+		o.failTimeout = timeout
+	}
+}
+
 // ReloadPeriodOption sets the interval for periodic reloading of node lists.
 func ReloadPeriodOption(period time.Duration) Option {
 	return func(opts *options) {
@@ -96,6 +114,16 @@ func RedisLoaderOption(redisLoader loader.Loader) Option {
 func HTTPLoaderOption(httpLoader loader.Loader) Option {
 	return func(opts *options) {
 		opts.httpLoader = httpLoader
+	}
+}
+
+// NodeDefaultsOption sets the hop-level values (resolver, hosts, interface,
+// so_mark, proxy protocol, netns) inherited by nodes loaded at runtime from
+// file, Redis, or HTTP sources. Inline nodes receive these at parse time;
+// this option makes the same values available to runtime-loaded nodes.
+func NodeDefaultsOption(defaults node_parser.HopDefaults) Option {
+	return func(opts *options) {
+		opts.nodeDefaults = defaults
 	}
 }
 
@@ -154,13 +182,12 @@ func (p *chainHop) Nodes() []*chain.Node {
 // Selection pipeline:
 //
 //  1. Hop-level bypass         — entire hop skipped if bypass matches (addr/host)
-//  2. Per-node filter (pool)   — each candidate must pass at least one gate:
-//     a. routing.Matcher     — boolean expression (Host/Protocol/Method/Path/
-//     Query/Header/Body). Match → non-zero Priority.
-//     b. isEligible fallback — when no Matcher set, checks node Options.Filter:
-//     checkHost(Host), checkProtocol(Protocol),
-//     checkPath(Path prefix).
-//     Nodes that fail all gates or hit a node-level bypass are excluded.
+//  2. Per-node matcher (pool)  — each candidate must pass the gate:
+//     routing.Matcher         — boolean expression (Host/Protocol/Method/
+//     Path/Query/Header/Body). Match → non-zero
+//     Priority. Nodes without a matcher are
+//     unconditional candidates.
+//     Nodes that fail the gate or hit a node-level bypass are excluded.
 //  3. Priority short-circuit   — if the top node has strictly higher Priority
 //     (>0) than the rest and no backup flag is present,
 //     it wins directly (selector skipped).
@@ -192,40 +219,26 @@ func (p *chainHop) Select(ctx context.Context, opts ...hop.SelectOption) *chain.
 		maxPriCount int
 		maxPriNode  *chain.Node
 		hasBackup   bool
+		sawFailed   bool
 	)
 	for _, node := range p.Nodes() {
 		if node == nil {
 			continue
 		}
-		// node level bypass
-		if node.Options().Bypass != nil &&
-			node.Options().Bypass.Contains(ctx, options.Network, options.Addr, bypass.WithHostOption(options.Host)) {
+		// A node currently marked failed (http.failCodes match, probe failure)
+		// is never selected, regardless of its priority or matcher. Checked
+		// before the eligibility gates so failed nodes skip matcher evaluation
+		// (body matching reads a large request prefix) and never reach the
+		// priority short-circuit.
+		if xs.IsFailed(node, p.options.failMaxFails, p.options.failTimeout) {
+			sawFailed = true
 			continue
 		}
-
+		if !p.nodeMatches(ctx, node, &options) {
+			continue
+		}
 		if matcher := node.Options().Matcher; matcher != nil {
-			// Gate 2a: routing.Matcher — boolean expression on HTTP-level fields.
-			// A match assigns a non-zero Priority (from rule specificity).
-			req := routing.Request{
-				ClientIP: options.ClientIP,
-				Network:  options.Network,
-				Host:     options.Host,
-				Protocol: options.Protocol,
-				Method:   options.Method,
-				Path:     options.Path,
-				Query:    options.Query,
-				Header:   options.Header,
-				Body:     options.Body,
-			}
-			if !matcher.Match(&req) {
-				continue
-			}
-			log.Debugf("node %s match request %s %s, priority %d", node.Name, req.Protocol, req.Host, node.Options().Priority)
-		} else {
-			// Gate 2b: fallback eligibility — simple host/protocol/path filters.
-			if !p.isEligible(node, &options) {
-				continue
-			}
+			log.Debugf("node %s match request %s %s, priority %d", node.Name, options.Protocol, options.Host, node.Options().Priority)
 		}
 
 		pri := node.Options().Priority
@@ -244,6 +257,22 @@ func (p *chainHop) Select(ctx context.Context, opts ...hop.SelectOption) *chain.
 		nodes = append(nodes, node)
 	}
 	if len(nodes) == 0 {
+		if sawFailed {
+			// All candidates are marked failed. Best-effort last resort: return
+			// the first candidate that matches this request, so a transient
+			// failure (e.g. a single 429) doesn't take the hop fully down — a
+			// successful dial in the caller resets the marker, so the node
+			// recovers as soon as it works again. Requests matching no node
+			// still yield nil (no route).
+			for _, node := range p.Nodes() {
+				if node != nil &&
+					xs.IsFailed(node, p.options.failMaxFails, p.options.failTimeout) &&
+					p.nodeMatches(ctx, node, &options) {
+					log.Debugf("last resort: node %s selected (all candidates failed)", node.Name)
+					return node
+				}
+			}
+		}
 		return nil
 	}
 	if len(nodes) == 1 {
@@ -327,66 +356,34 @@ func isAllBackup(nodes []*chain.Node) bool {
 	return len(nodes) > 0
 }
 
-func (p *chainHop) isEligible(node *chain.Node, opts *hop.SelectOptions) bool {
+// nodeMatches reports whether node passes the per-node bypass and matcher
+// gates for the given selection options. Shared by the candidate-pool scan
+// and the all-failed last-resort fallback. A node with no matcher is an
+// unconditional candidate (legacy filter config is normalized to a matcher
+// at parse time).
+func (p *chainHop) nodeMatches(ctx context.Context, node *chain.Node, opts *hop.SelectOptions) bool {
 	if node == nil {
 		return false
 	}
-	if node.Options().Filter == nil {
-		return true
-	}
-
-	if !p.checkHost(opts.Host, node) || !p.checkProtocol(opts.Protocol, node) || !p.checkPath(opts.Path, node) {
+	if node.Options().Bypass != nil &&
+		node.Options().Bypass.Contains(ctx, opts.Network, opts.Addr, bypass.WithHostOption(opts.Host)) {
 		return false
+	}
+	if matcher := node.Options().Matcher; matcher != nil {
+		req := routing.Request{
+			ClientIP: opts.ClientIP,
+			Network:  opts.Network,
+			Host:     opts.Host,
+			Protocol: opts.Protocol,
+			Method:   opts.Method,
+			Path:     opts.Path,
+			Query:    opts.Query,
+			Header:   opts.Header,
+			Body:     opts.Body,
+		}
+		return matcher.Match(&req)
 	}
 	return true
-}
-
-func (p *chainHop) checkHost(host string, node *chain.Node) bool {
-	var vhost string
-	if filter := node.Options().Filter; filter != nil {
-		vhost = filter.Host
-	}
-	if vhost == "" { // backup node
-		return true
-	}
-
-	if host == "" {
-		return false
-	}
-
-	if v, _, _ := net.SplitHostPort(host); v != "" {
-		host = v
-	}
-
-	if vhost == host || vhost[0] == '.' && strings.HasSuffix(host, vhost[1:]) {
-		return true
-	}
-
-	return false
-}
-
-func (p *chainHop) checkProtocol(protocol string, node *chain.Node) bool {
-	var prot string
-	if filter := node.Options().Filter; filter != nil {
-		prot = filter.Protocol
-	}
-	if prot == "" {
-		return true
-	}
-	return prot == protocol
-}
-
-func (p *chainHop) checkPath(path string, node *chain.Node) bool {
-	var pathFilter string
-	if filter := node.Options().Filter; filter != nil {
-		pathFilter = filter.Path
-	}
-
-	if pathFilter == "" {
-		return true
-	}
-
-	return strings.HasPrefix(path, pathFilter)
 }
 
 func (p *chainHop) periodReload(ctx context.Context) error {
@@ -499,6 +496,20 @@ func (p *chainHop) parseNode(r io.Reader) ([]*chain.Node, error) {
 		if nc == nil {
 			continue
 		}
+
+		name := nc.Name
+		nc, err := node_parser.ResolveConfig(nc)
+		if err != nil {
+			// Warn and skip: file/Redis/HTTP reloads must stay resilient
+			// to a single bad entry. (Contrast with ParseHop, which
+			// fails the whole hop on a dangling reference at startup.)
+			p.logger.Warnf("skip node %s: %v", name, err)
+			errs = append(errs, err)
+			continue
+		}
+
+		// Loaded nodes inherit the same hop-level defaults as inline nodes.
+		nc = p.options.nodeDefaults.Apply(nc)
 
 		node, err := node_parser.ParseNode(p.options.name, nc, logger.Default())
 		if err != nil {

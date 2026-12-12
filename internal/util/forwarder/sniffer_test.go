@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"context"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -21,9 +22,12 @@ import (
 	"github.com/go-gost/core/hop"
 	"github.com/go-gost/core/recorder"
 	"github.com/go-gost/core/rewriter"
-	"github.com/klauspost/compress/zstd"
+	xctx "github.com/go-gost/x/ctx"
 	xlogger "github.com/go-gost/x/logger"
 	xrecorder "github.com/go-gost/x/recorder"
+	"github.com/klauspost/compress/zstd"
+
+	"github.com/go-gost/x/internal/util/sniffing"
 )
 
 // =============================================================================
@@ -33,6 +37,16 @@ import (
 type noopRecorder struct{}
 
 func (n *noopRecorder) Record(_ context.Context, _ []byte, _ ...recorder.RecordOption) error {
+	return nil
+}
+
+// captureRecorder records every payload written through recorder.Recorder.
+type captureRecorder struct {
+	data [][]byte
+}
+
+func (r *captureRecorder) Record(_ context.Context, b []byte, _ ...recorder.RecordOption) error {
+	r.data = append(r.data, append([]byte(nil), b...))
 	return nil
 }
 
@@ -230,7 +244,6 @@ func TestRewriteReqBody_Gzip(t *testing.T) {
 	})
 }
 
-
 func TestClampBodySize(t *testing.T) {
 	tests := []struct {
 		name string
@@ -297,7 +310,7 @@ func TestEffectiveReadTimeout(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			h := &Sniffer{ReadTimeout: tt.snifferTO}
-			ho := &HandleOptions{readTimeout: tt.hoTO}
+			ho := &HandleOptions{ReadTimeout: tt.hoTO}
 			got := h.effectiveReadTimeout(ho)
 			if got != tt.want {
 				t.Errorf("effectiveReadTimeout() = %v, want %v", got, tt.want)
@@ -541,9 +554,10 @@ func TestHandleHTTP_BasicProxy(t *testing.T) {
 	}))
 	defer upstream.Close()
 
+	rec := &captureRecorder{}
 	h := &Sniffer{
 		ReadTimeout: 5 * time.Second,
-		Recorder:    &noopRecorder{},
+		Recorder:    rec,
 	}
 	ro := &xrecorder.HandlerRecorderObject{}
 
@@ -555,12 +569,12 @@ func TestHandleHTTP_BasicProxy(t *testing.T) {
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- h.HandleHTTP(context.Background(), serverConn,
-			WithService("test-svc"),
-			WithDial(func(ctx context.Context, network, address string) (net.Conn, error) {
+			sniffing.WithService("test-svc"),
+			sniffing.WithDial(func(ctx context.Context, network, address string) (net.Conn, error) {
 				return net.Dial("tcp", upstream.Listener.Addr().String())
 			}),
-			WithRecorderObject(ro),
-			WithLog(xlogger.Nop()),
+			sniffing.WithRecorderObject(ro),
+			sniffing.WithLog(xlogger.Nop()),
 		)
 	}()
 
@@ -581,17 +595,81 @@ func TestHandleHTTP_BasicProxy(t *testing.T) {
 		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusOK)
 	}
 
-	clientConn.Close()
-	if err := <-errCh; err != nil {
-		t.Logf("HandleHTTP returned: %v", err)
+	// Drain the body so HandleHTTP's response write completes before the
+	// client side closes (net.Pipe writes block until read).
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if string(body) != "OK from upstream" {
+		t.Errorf("body = %q, want %q", body, "OK from upstream")
 	}
 
-	// Verify recorder object was populated.
-	if ro.SrcAddr == "" {
-		t.Error("SrcAddr should be populated")
+	clientConn.Close()
+	if err := <-errCh; err != nil {
+		t.Errorf("HandleHTTP returned: %v", err)
 	}
-	if ro.DstAddr == "" {
-		t.Error("DstAddr should be populated")
+
+	// HandleHTTP records on an internal clone of ro and publishes it via
+	// h.Recorder, so assert on the captured payload.
+	if len(rec.data) != 1 {
+		t.Fatalf("expected 1 recorder event, got %d", len(rec.data))
+	}
+	var recorded xrecorder.HandlerRecorderObject
+	if err := json.Unmarshal(rec.data[0], &recorded); err != nil {
+		t.Fatalf("unmarshal recorder event: %v", err)
+	}
+	if recorded.SrcAddr == "" {
+		t.Error("recorded srcAddr should be populated")
+	}
+	if recorded.DstAddr == "" {
+		t.Error("recorded dstAddr should be populated")
+	}
+}
+
+func TestHandleHTTP_ClientIDReachesHop(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	hop := &clientIDHop{node: &chain.Node{Name: "backend", Addr: upstream.Listener.Addr().String()}}
+	h := &Sniffer{ReadTimeout: 5 * time.Second}
+	ro := &xrecorder.HandlerRecorderObject{}
+
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- h.HandleHTTP(context.Background(), serverConn,
+			sniffing.WithHop(hop),
+			sniffing.WithClientID(func(*http.Request) string { return "sess-1" }),
+			sniffing.WithRecorderObject(ro),
+			sniffing.WithLog(xlogger.Nop()),
+		)
+	}()
+
+	req, _ := http.NewRequest("GET", "http://example.com/", nil)
+	if err := req.Write(clientConn); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(clientConn), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	clientConn.Close()
+	if err := <-errCh; err != nil {
+		t.Fatal(err)
+	}
+	if hop.clientID != "sess-1" {
+		t.Fatalf("hop client ID = %q, want %q", hop.clientID, "sess-1")
 	}
 }
 
@@ -612,9 +690,9 @@ func TestHandleHTTP_HTTP2Detection(t *testing.T) {
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- h.HandleHTTP(context.Background(), serverConn,
-			WithService("test-svc"),
-			WithRecorderObject(ro),
-			WithLog(xlogger.Nop()),
+			sniffing.WithService("test-svc"),
+			sniffing.WithRecorderObject(ro),
+			sniffing.WithLog(xlogger.Nop()),
 		)
 	}()
 
@@ -637,16 +715,16 @@ func TestHandleHTTP_HTTP2Detection(t *testing.T) {
 
 func TestWithService(t *testing.T) {
 	opts := &HandleOptions{}
-	WithService("mysvc")(opts)
-	if opts.service != "mysvc" {
-		t.Errorf("service = %q, want %q", opts.service, "mysvc")
+	sniffing.WithService("mysvc")(opts)
+	if opts.Service != "mysvc" {
+		t.Errorf("service = %q, want %q", opts.Service, "mysvc")
 	}
 }
 
 func TestWithHTTPKeepalive(t *testing.T) {
 	opts := &HandleOptions{}
-	WithHTTPKeepalive(true)(opts)
-	if !opts.httpKeepalive {
+	sniffing.WithHTTPKeepalive(true)(opts)
+	if !opts.HTTPKeepalive {
 		t.Errorf("httpKeepalive = false, want true")
 	}
 }
@@ -654,17 +732,75 @@ func TestWithHTTPKeepalive(t *testing.T) {
 func TestWithNode(t *testing.T) {
 	opts := &HandleOptions{}
 	node := &chain.Node{Name: "test-node", Addr: "127.0.0.1:8080"}
-	WithNode(node)(opts)
-	if opts.node != node {
+	sniffing.WithNode(node)(opts)
+	if opts.Node != node {
 		t.Errorf("node not set")
+	}
+}
+
+func TestHandleHTTP_HostPattern(t *testing.T) {
+	// Upstream echoes the Host header it received in the response body.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(r.Host))
+	}))
+	defer upstream.Close()
+
+	rec := &captureRecorder{}
+	h := &Sniffer{Recorder: rec}
+	ro := &xrecorder.HandlerRecorderObject{}
+
+	// Node with HostPattern: derive Host from the first path segment.
+	node := chain.NewNode("githubio", "unused:443",
+		chain.HTTPNodeOption(&chain.HTTPNodeSettings{
+			HostPattern: regexp.MustCompile(`^/([a-z0-9-]+\.github\.io)/`),
+			Host:        "$1",
+		}),
+	)
+
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- h.HandleHTTP(context.Background(), serverConn,
+			sniffing.WithService("test"),
+			sniffing.WithNode(node),
+			sniffing.WithRecorderObject(ro),
+			sniffing.WithDial(func(ctx context.Context, network, address string) (net.Conn, error) {
+				return net.Dial("tcp", upstream.Listener.Addr().String())
+			}),
+			sniffing.WithLog(xlogger.Nop()),
+		)
+	}()
+
+	// Request path encodes the upstream host as its first segment.
+	req, _ := http.NewRequest("GET", "http://gh.home.pi/microsoft.github.io/foo", nil)
+	req.Close = true
+	if err := req.Write(clientConn); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := http.ReadResponse(bufio.NewReader(clientConn), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	clientConn.Close()
+	<-errCh // teardown error on net.Pipe keep-alive is expected; ignore it
+
+	if got := string(body); got != "microsoft.github.io" {
+		t.Errorf("upstream Host = %q, want %q", got, "microsoft.github.io")
 	}
 }
 
 func TestWithHop(t *testing.T) {
 	opts := &HandleOptions{}
 	mh := &mockHop{}
-	WithHop(mh)(opts)
-	if opts.hop != mh {
+	sniffing.WithHop(mh)(opts)
+	if opts.Hop != mh {
 		t.Errorf("hop not set")
 	}
 }
@@ -672,8 +808,8 @@ func TestWithHop(t *testing.T) {
 func TestWithBypass(t *testing.T) {
 	opts := &HandleOptions{}
 	bp := &mockBypass{contains: true}
-	WithBypass(bp)(opts)
-	if opts.bypass != bp {
+	sniffing.WithBypass(bp)(opts)
+	if opts.Bypass != bp {
 		t.Errorf("bypass not set")
 	}
 }
@@ -681,8 +817,8 @@ func TestWithBypass(t *testing.T) {
 func TestWithRecorderObject(t *testing.T) {
 	opts := &HandleOptions{}
 	ro := &xrecorder.HandlerRecorderObject{}
-	WithRecorderObject(ro)(opts)
-	if opts.recorderObject != ro {
+	sniffing.WithRecorderObject(ro)(opts)
+	if opts.RecorderObject != ro {
 		t.Errorf("recorderObject not set")
 	}
 }
@@ -690,8 +826,8 @@ func TestWithRecorderObject(t *testing.T) {
 func TestWithLog(t *testing.T) {
 	opts := &HandleOptions{}
 	log := xlogger.Nop()
-	WithLog(log)(opts)
-	if opts.log != log {
+	sniffing.WithLog(log)(opts)
+	if opts.Log != log {
 		t.Errorf("log not set")
 	}
 }
@@ -714,16 +850,30 @@ func (m *mockHop) Select(ctx context.Context, opts ...hop.SelectOption) *chain.N
 // Ensure mockHop implements hop.Hop.
 var _ hop.Hop = (*mockHop)(nil)
 
+// clientIDHop records the client ID carried by the selection context.
+type clientIDHop struct {
+	node     *chain.Node
+	clientID string
+}
+
+func (h *clientIDHop) Select(ctx context.Context, opts ...hop.SelectOption) *chain.Node {
+	h.clientID = string(xctx.ClientIDFromContext(ctx))
+	return h.node
+}
+
+var _ hop.Hop = (*clientIDHop)(nil)
+
 // =============================================================================
 // HandleHTTP Edge Case Tests
 // =============================================================================
 
 func TestHandleHTTP_DialError(t *testing.T) {
+	rec := &captureRecorder{}
 	h := &Sniffer{
 		ReadTimeout: 5 * time.Second,
-		Recorder:    &noopRecorder{},
+		Recorder:    rec,
 	}
-	ro := &xrecorder.HandlerRecorderObject{}
+	ro := &xrecorder.HandlerRecorderObject{SID: "dial-error", Service: "test-svc"}
 
 	clientConn, serverConn := net.Pipe()
 	defer clientConn.Close()
@@ -732,11 +882,12 @@ func TestHandleHTTP_DialError(t *testing.T) {
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- h.HandleHTTP(context.Background(), serverConn,
-			WithDial(func(ctx context.Context, network, address string) (net.Conn, error) {
+			sniffing.WithDial(func(ctx context.Context, network, address string) (net.Conn, error) {
 				return nil, io.ErrUnexpectedEOF
 			}),
-			WithRecorderObject(ro),
-			WithLog(xlogger.Nop()),
+			sniffing.WithHop(&mockHop{nodes: []*chain.Node{{Name: "backend", Addr: "example.com:80"}}}),
+			sniffing.WithRecorderObject(ro),
+			sniffing.WithLog(xlogger.Nop()),
 		)
 	}()
 
@@ -760,6 +911,38 @@ func TestHandleHTTP_DialError(t *testing.T) {
 	if err == nil {
 		t.Error("expected error from failed dial, got nil")
 	}
+
+	// A dial failure must leave a stats row. Before the fix the sniffer
+	// returned before httpRoundTrip and the forward handler's defer skipped
+	// the zero-time recorder object, so the failure was invisible.
+	if len(rec.data) != 1 {
+		t.Fatalf("expected 1 recorder event for a dial failure, got %d", len(rec.data))
+	}
+	var recorded xrecorder.HandlerRecorderObject
+	if err := json.Unmarshal(rec.data[0], &recorded); err != nil {
+		t.Fatalf("unmarshal recorder event: %v", err)
+	}
+	if recorded.Node != "backend" {
+		t.Errorf("recorded node = %q, want %q", recorded.Node, "backend")
+	}
+	if recorded.Time.IsZero() {
+		t.Error("recorded time should be populated")
+	}
+	if recorded.Err == "" {
+		t.Error("recorded error should be populated")
+	}
+	if recorded.HTTP == nil {
+		t.Fatal("recorded HTTP object should be populated")
+	}
+	if recorded.HTTP.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("recorded status = %d, want %d", recorded.HTTP.StatusCode, http.StatusServiceUnavailable)
+	}
+	if recorded.HTTP.Method != http.MethodGet {
+		t.Errorf("recorded method = %q, want %q", recorded.HTTP.Method, http.MethodGet)
+	}
+	if recorded.HTTP.URI != "/" {
+		t.Errorf("recorded URI = %q, want %q", recorded.HTTP.URI, "/")
+	}
 }
 
 func TestHandleHTTP_HTTP10Request(t *testing.T) {
@@ -782,11 +965,11 @@ func TestHandleHTTP_HTTP10Request(t *testing.T) {
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- h.HandleHTTP(context.Background(), serverConn,
-			WithDial(func(ctx context.Context, network, address string) (net.Conn, error) {
+			sniffing.WithDial(func(ctx context.Context, network, address string) (net.Conn, error) {
 				return net.Dial("tcp", upstream.Listener.Addr().String())
 			}),
-			WithRecorderObject(ro),
-			WithLog(xlogger.Nop()),
+			sniffing.WithRecorderObject(ro),
+			sniffing.WithLog(xlogger.Nop()),
 		)
 	}()
 
@@ -926,10 +1109,10 @@ var _ hop.Hop = (*configurableHop)(nil)
 
 func TestResolveHTTPNode_Bypass(t *testing.T) {
 	ho := &HandleOptions{
-		service:        "test-svc",
-		bypass:         &mockBypass{contains: true},
-		log:            xlogger.Nop(),
-		recorderObject: &xrecorder.HandlerRecorderObject{},
+		Service:        "test-svc",
+		Bypass:         &mockBypass{contains: true},
+		Log:            xlogger.Nop(),
+		RecorderObject: &xrecorder.HandlerRecorderObject{},
 	}
 	req, _ := http.NewRequest("GET", "http://example.com/path", nil)
 
@@ -950,8 +1133,8 @@ func TestResolveHTTPNode_Bypass(t *testing.T) {
 
 func TestResolveHTTPNode_NoHop(t *testing.T) {
 	ho := &HandleOptions{
-		log:            xlogger.Nop(),
-		recorderObject: &xrecorder.HandlerRecorderObject{},
+		Log:            xlogger.Nop(),
+		RecorderObject: &xrecorder.HandlerRecorderObject{},
 	}
 	req, _ := http.NewRequest("GET", "http://example.com/path", nil)
 
@@ -972,9 +1155,9 @@ func TestResolveHTTPNode_NoHop(t *testing.T) {
 
 func TestResolveHTTPNode_HopReturnsNil(t *testing.T) {
 	ho := &HandleOptions{
-		hop:            &configurableHop{node: nil},
-		log:            xlogger.Nop(),
-		recorderObject: &xrecorder.HandlerRecorderObject{},
+		Hop:            &configurableHop{node: nil},
+		Log:            xlogger.Nop(),
+		RecorderObject: &xrecorder.HandlerRecorderObject{},
 	}
 	req, _ := http.NewRequest("GET", "http://example.com/path", nil)
 
@@ -999,9 +1182,9 @@ func TestResolveHTTPNode_HopReturnsNil(t *testing.T) {
 func TestResolveHTTPNode_HopReturnsValidNode(t *testing.T) {
 	expectedNode := &chain.Node{Name: "backend", Addr: "10.0.0.1:8080"}
 	ho := &HandleOptions{
-		hop:            &configurableHop{node: expectedNode},
-		log:            xlogger.Nop(),
-		recorderObject: &xrecorder.HandlerRecorderObject{},
+		Hop:            &configurableHop{node: expectedNode},
+		Log:            xlogger.Nop(),
+		RecorderObject: &xrecorder.HandlerRecorderObject{},
 	}
 	req, _ := http.NewRequest("GET", "http://example.com/path", nil)
 
@@ -1019,9 +1202,9 @@ func TestResolveHTTPNode_HopReturnsValidNode(t *testing.T) {
 
 func TestResolveHTTPNode_HopReturnsNodeWithoutAddr(t *testing.T) {
 	ho := &HandleOptions{
-		hop:            &configurableHop{node: &chain.Node{Name: "backend"}},
-		log:            xlogger.Nop(),
-		recorderObject: &xrecorder.HandlerRecorderObject{},
+		Hop:            &configurableHop{node: &chain.Node{Name: "backend"}},
+		Log:            xlogger.Nop(),
+		RecorderObject: &xrecorder.HandlerRecorderObject{},
 	}
 	req, _ := http.NewRequest("GET", "http://example.com/path", nil)
 
@@ -1049,8 +1232,8 @@ func TestResolveHTTPNode_HopReturnsNodeWithoutAddr(t *testing.T) {
 
 func TestResolveTLSNode_NoHop(t *testing.T) {
 	ho := &HandleOptions{
-		log:            xlogger.Nop(),
-		recorderObject: &xrecorder.HandlerRecorderObject{},
+		Log:            xlogger.Nop(),
+		RecorderObject: &xrecorder.HandlerRecorderObject{},
 	}
 
 	node, err := resolveTLSNode(context.Background(), "example.com", ho)
@@ -1067,9 +1250,9 @@ func TestResolveTLSNode_NoHop(t *testing.T) {
 
 func TestResolveTLSNode_HopReturnsNil(t *testing.T) {
 	ho := &HandleOptions{
-		hop:            &configurableHop{node: nil},
-		log:            xlogger.Nop(),
-		recorderObject: &xrecorder.HandlerRecorderObject{},
+		Hop:            &configurableHop{node: nil},
+		Log:            xlogger.Nop(),
+		RecorderObject: &xrecorder.HandlerRecorderObject{},
 	}
 
 	node, err := resolveTLSNode(context.Background(), "example.com", ho)
@@ -1087,9 +1270,9 @@ func TestResolveTLSNode_HopReturnsNil(t *testing.T) {
 func TestResolveTLSNode_HopReturnsValidNode(t *testing.T) {
 	expectedNode := &chain.Node{Name: "backend", Addr: "10.0.0.1:443"}
 	ho := &HandleOptions{
-		hop:            &configurableHop{node: expectedNode},
-		log:            xlogger.Nop(),
-		recorderObject: &xrecorder.HandlerRecorderObject{},
+		Hop:            &configurableHop{node: expectedNode},
+		Log:            xlogger.Nop(),
+		RecorderObject: &xrecorder.HandlerRecorderObject{},
 	}
 
 	node, err := resolveTLSNode(context.Background(), "example.com", ho)
@@ -1103,9 +1286,9 @@ func TestResolveTLSNode_HopReturnsValidNode(t *testing.T) {
 
 func TestResolveTLSNode_HopReturnsNodeWithoutAddr(t *testing.T) {
 	ho := &HandleOptions{
-		hop:            &configurableHop{node: &chain.Node{Name: "backend"}},
-		log:            xlogger.Nop(),
-		recorderObject: &xrecorder.HandlerRecorderObject{},
+		Hop:            &configurableHop{node: &chain.Node{Name: "backend"}},
+		Log:            xlogger.Nop(),
+		RecorderObject: &xrecorder.HandlerRecorderObject{},
 	}
 
 	node, err := resolveTLSNode(context.Background(), "example.com", ho)
@@ -1720,8 +1903,8 @@ func TestServeH2_InvalidPreface(t *testing.T) {
 		Recorder:    &noopRecorder{},
 	}
 	ho := &HandleOptions{
-		log:            xlogger.Nop(),
-		recorderObject: &xrecorder.HandlerRecorderObject{},
+		Log:            xlogger.Nop(),
+		RecorderObject: &xrecorder.HandlerRecorderObject{},
 	}
 
 	clientConn, serverConn := net.Pipe()
@@ -1743,7 +1926,6 @@ func TestServeH2_InvalidPreface(t *testing.T) {
 // =============================================================================
 // SSE (Server-Sent Events) Tests
 // =============================================================================
-
 
 func TestRewriteRespBody_SSE_ContentType(t *testing.T) {
 	// rewriteRespBody now rewrites SSE per-event via the universal wrapper.
@@ -1956,6 +2138,89 @@ func TestNewRewriteBody(t *testing.T) {
 		body.Close()
 		if string(got) != "hi world" {
 			t.Errorf("body = %q, want %q", string(got), "hi world")
+		}
+	})
+}
+
+func TestRewriteJSONDelete(t *testing.T) {
+	makeRewrite := func(rewriteType, match, replace string) chain.HTTPBodyRewriteSettings {
+		return chain.HTTPBodyRewriteSettings{
+			Pattern:     regexp.MustCompile(match),
+			Type:        rewriteType,
+			Replacement: []byte(replace),
+		}
+	}
+	ctx := context.Background()
+
+	t.Run("delete matched field", func(t *testing.T) {
+		src := io.NopCloser(strings.NewReader(`{"user":{"id":123},"keep":1}`))
+		body, err := newRewriteBody(ctx, src, []chain.HTTPBodyRewriteSettings{
+			makeRewrite("json-:user.id", "123", ""),
+		}, "application/json", "", -1, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body == nil {
+			t.Fatal("expected non-nil body")
+		}
+		got, _ := io.ReadAll(body)
+		body.Close()
+		if string(got) != `{"user":{},"keep":1}` {
+			t.Errorf("body = %q, want %q", string(got), `{"user":{},"keep":1}`)
+		}
+	})
+
+	t.Run("no match leaves body unchanged", func(t *testing.T) {
+		src := io.NopCloser(strings.NewReader(`{"user":{"id":123},"keep":1}`))
+		body, err := newRewriteBody(ctx, src, []chain.HTTPBodyRewriteSettings{
+			makeRewrite("json-:user.id", "^9$", ""),
+		}, "application/json", "", -1, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body == nil {
+			t.Fatal("expected non-nil body")
+		}
+		got, _ := io.ReadAll(body)
+		body.Close()
+		if string(got) != `{"user":{"id":123},"keep":1}` {
+			t.Errorf("body = %q, want %q (unchanged)", string(got), `{"user":{"id":123},"keep":1}`)
+		}
+	})
+
+	t.Run("non-json content type filtered out", func(t *testing.T) {
+		src := io.NopCloser(strings.NewReader(`{"user":{"id":123},"keep":1}`))
+		body, err := newRewriteBody(ctx, src, []chain.HTTPBodyRewriteSettings{
+			makeRewrite("json-:user.id", "123", ""),
+		}, "text/plain", "", -1, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body == nil {
+			t.Fatal("expected non-nil body")
+		}
+		got, _ := io.ReadAll(body)
+		body.Close()
+		if string(got) != `{"user":{"id":123},"keep":1}` {
+			t.Errorf("body = %q, want %q (unchanged)", string(got), `{"user":{"id":123},"keep":1}`)
+		}
+	})
+
+	t.Run("json: prefix still replaces", func(t *testing.T) {
+		src := io.NopCloser(strings.NewReader(`{"user":{"id":123},"keep":1}`))
+		body, err := newRewriteBody(ctx, src, []chain.HTTPBodyRewriteSettings{
+			makeRewrite("json:user.id", "123", "999"),
+		}, "application/json", "", -1, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body == nil {
+			t.Fatal("expected non-nil body")
+		}
+		got, _ := io.ReadAll(body)
+		body.Close()
+		if string(got) != `{"user":{"id":"999"},"keep":1}` {
+			t.Errorf("body = %q, want %q", string(got), `{"user":{"id":"999"},"keep":1}`)
 		}
 	})
 }

@@ -7,11 +7,12 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	yaml "github.com/goccy/go-yaml"
 	"github.com/mitchellh/mapstructure"
 	"github.com/spf13/viper"
-	"gopkg.in/yaml.v3"
 )
 
 var (
@@ -28,7 +29,20 @@ func init() {
 var (
 	global    = &Config{}
 	globalMux sync.RWMutex
+
+	// configFile remembers the last file loaded via ReadFile so the API can
+	// save back to the same location (issue go-gost/x#123).
+	configFile atomic.Value // string
 )
+
+// ConfigFile returns the path of the last config file loaded via ReadFile,
+// or an empty string when the config came from stdin, a URL, or inline JSON.
+func ConfigFile() string {
+	if s, ok := configFile.Load().(string); ok {
+		return s
+	}
+	return ""
+}
 
 func Global() *Config {
 	globalMux.RLock()
@@ -107,6 +121,19 @@ type MetricsConfig struct {
 	Auther string      `yaml:",omitempty" json:"auther,omitempty"`
 }
 
+// DashboardConfig enables the in-process monitoring dashboard read model,
+// exposed by the API service at GET /dashboard/snapshot.
+type DashboardConfig struct {
+	Enabled    bool                     `yaml:",omitempty" json:"enabled,omitempty"`
+	Connections *ConnectionLimitConfig `yaml:",omitempty" json:"connections,omitempty"`
+}
+
+// ConnectionLimitConfig toggles and caps the in-process connection history
+// ring retained by the dashboard. Omit to keep the default of 1024.
+type ConnectionLimitConfig struct {
+	Limit int `yaml:"limit,omitempty" json:"limit,omitempty"`
+}
+
 type TLSConfig struct {
 	CertFile   string      `yaml:"certFile,omitempty" json:"certFile,omitempty"`
 	KeyFile    string      `yaml:"keyFile,omitempty" json:"keyFile,omitempty"`
@@ -134,6 +161,7 @@ type TLSOptions struct {
 type PluginConfig struct {
 	Type    string        `json:"type"`
 	Addr    string        `json:"addr"`
+	Command []string      `yaml:"command,omitempty" json:"command,omitempty"`
 	TLS     *TLSConfig    `yaml:",omitempty" json:"tls,omitempty"`
 	Timeout time.Duration `yaml:",omitempty" json:"timeout,omitempty"`
 	Token   string        `yaml:",omitempty" json:"token,omitempty"`
@@ -160,6 +188,14 @@ type SelectorConfig struct {
 	MaxFails    int           `yaml:"maxFails" json:"maxFails"`
 	FailTimeout time.Duration `yaml:"failTimeout" json:"failTimeout"`
 	MaxLatency  time.Duration `yaml:"maxLatency,omitempty" json:"maxLatency,omitempty"`
+	// MaxParallel limits the number of nodes racing concurrently in a
+	// single connection attempt. It only applies to the parallel strategy.
+	// A value <= 0 means no limit.
+	MaxParallel int `yaml:"maxParallel,omitempty" json:"maxParallel,omitempty"`
+	// ParallelMode selects how the racing nodes are picked from the
+	// candidate pool: "round" (default) or "random". It only applies to the
+	// parallel strategy.
+	ParallelMode string `yaml:"parallelMode,omitempty" json:"parallelMode,omitempty"`
 }
 
 type AdmissionConfig struct {
@@ -190,7 +226,8 @@ type BypassConfig struct {
 }
 
 type FileLoader struct {
-	Path string `json:"path"`
+	Path   string `json:"path"`
+	Format string `yaml:",omitempty" json:"format,omitempty"`
 }
 
 type RedisLoader struct {
@@ -205,6 +242,7 @@ type RedisLoader struct {
 type HTTPLoader struct {
 	URL     string        `yaml:"url" json:"url"`
 	Timeout time.Duration `yaml:",omitempty" json:"timeout,omitempty"`
+	Format  string        `yaml:",omitempty" json:"format,omitempty"`
 }
 
 type NameserverConfig struct {
@@ -285,6 +323,13 @@ type RecorderConfig struct {
 	HTTP   *HTTPRecorder  `yaml:"http,omitempty" json:"http,omitempty"`
 	Redis  *RedisRecorder `yaml:",omitempty" json:"redis,omitempty"`
 	Plugin *PluginConfig  `yaml:",omitempty" json:"plugin,omitempty"`
+}
+
+// P2PConfig defines a named p2p tunnel provider, currently backed by an
+// external gRPC plugin process.
+type P2PConfig struct {
+	Name   string        `json:"name"`
+	Plugin *PluginConfig `yaml:",omitempty" json:"plugin,omitempty"`
 }
 
 type FileRecorder struct {
@@ -450,6 +495,17 @@ type HTTPBodyRewriteConfig struct {
 	MaxChunkSize int    `yaml:"maxChunkSize,omitempty" json:"maxChunkSize,omitempty"`
 }
 
+type HTTPHeaderRewriteConfig struct {
+	// Name is the header name regex, e.g. "(?i)^(location|set-cookie)$".
+	Name string
+	// Match is the header value regex.
+	Match string
+	// Replacement is the replacement string.
+	Replacement string
+	// Rewriter is the name of the rewriter plugin (via registry).
+	Rewriter string `yaml:",omitempty" json:"rewriter,omitempty"`
+}
+
 type NodeFilterConfig struct {
 	Host     string `yaml:",omitempty" json:"host,omitempty"`
 	Protocol string `yaml:",omitempty" json:"protocol,omitempty"`
@@ -491,6 +547,9 @@ type ProbeConfig struct {
 type HTTPNodeConfig struct {
 	// rewrite host header
 	Host string `yaml:",omitempty" json:"host,omitempty"`
+	// regex matched against the request path to derive Host; Host becomes a
+	// replacement template ($1, $2, ...) when set.
+	HostPattern string `yaml:"hostPattern,omitempty" json:"hostPattern,omitempty"`
 	// Deprecated: use requestHeader instead
 	Header map[string]string `yaml:",omitempty" json:"header,omitempty"`
 	// additional request header
@@ -507,6 +566,11 @@ type HTTPNodeConfig struct {
 	RewriteRequestBody []HTTPBodyRewriteConfig `yaml:"rewriteRequestBody,omitempty" json:"rewriteRequestBody,omitempty"`
 	// rewrite response body
 	RewriteResponseBody []HTTPBodyRewriteConfig `yaml:"rewriteResponseBody,omitempty" json:"rewriteResponseBody,omitempty"`
+
+	// rewrite request header values
+	RewriteRequestHeader []HTTPHeaderRewriteConfig `yaml:"rewriteRequestHeader,omitempty" json:"rewriteRequestHeader,omitempty"`
+	// rewrite response header values
+	RewriteResponseHeader []HTTPHeaderRewriteConfig `yaml:"rewriteResponseHeader,omitempty" json:"rewriteResponseHeader,omitempty"`
 
 	// comma-separated response status codes marking the node failed, e.g. "429,5xx"
 	FailCodes string `yaml:"failCodes,omitempty" json:"failCodes,omitempty"`
@@ -733,6 +797,7 @@ type Config struct {
 	Services   []*ServiceConfig   `json:"services"`
 	Chains     []*ChainConfig     `yaml:",omitempty" json:"chains,omitempty"`
 	Hops       []*HopConfig       `yaml:",omitempty" json:"hops,omitempty"`
+	Nodes      []*NodeConfig      `yaml:",omitempty" json:"nodes,omitempty"`
 	Authers    []*AutherConfig    `yaml:",omitempty" json:"authers,omitempty"`
 	Admissions []*AdmissionConfig `yaml:",omitempty" json:"admissions,omitempty"`
 	Bypasses   []*BypassConfig    `yaml:",omitempty" json:"bypasses,omitempty"`
@@ -743,6 +808,7 @@ type Config struct {
 	SDs        []*SDConfig        `yaml:"sds,omitempty" json:"sds,omitempty"`
 	Recorders  []*RecorderConfig  `yaml:",omitempty" json:"recorders,omitempty"`
 	Rewriters  []*RewriterConfig  `yaml:",omitempty" json:"rewriters,omitempty"`
+	P2Ps       []*P2PConfig       `yaml:"p2ps,omitempty" json:"p2ps,omitempty"`
 	Caches     []*CacheConfig     `yaml:",omitempty" json:"caches,omitempty"`
 	Limiters   []*LimiterConfig   `yaml:",omitempty" json:"limiters,omitempty"`
 	Quotas     []*QuotaConfig     `yaml:",omitempty" json:"quotas,omitempty"`
@@ -755,6 +821,7 @@ type Config struct {
 	Profiling  *ProfilingConfig   `yaml:",omitempty" json:"profiling,omitempty"`
 	API        *APIConfig         `yaml:",omitempty" json:"api,omitempty"`
 	Metrics    *MetricsConfig     `yaml:",omitempty" json:"metrics,omitempty"`
+	Dashboard  *DashboardConfig   `yaml:",omitempty" json:"dashboard,omitempty"`
 }
 
 func (c *Config) Load() error {
@@ -780,6 +847,7 @@ func (c *Config) ReadFile(file string) error {
 	if err := v.ReadInConfig(); err != nil {
 		return err
 	}
+	configFile.Store(file)
 	return v.Unmarshal(c, viper.DecodeHook(gostDecodeHook()))
 }
 
@@ -793,9 +861,8 @@ func (c *Config) Write(w io.Writer, format string) error {
 	case "yaml":
 		fallthrough
 	default:
-		enc := yaml.NewEncoder(w)
+		enc := yaml.NewEncoder(w, yaml.Indent(2))
 		defer enc.Close()
-		enc.SetIndent(2)
 
 		return enc.Encode(c)
 	}

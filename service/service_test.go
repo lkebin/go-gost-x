@@ -1,10 +1,12 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,11 +15,14 @@ import (
 	"github.com/go-gost/core/admission"
 	"github.com/go-gost/core/handler"
 	"github.com/go-gost/core/listener"
+	"github.com/go-gost/core/logger"
 	"github.com/go-gost/core/metadata"
 	"github.com/go-gost/core/observer"
 	"github.com/go-gost/core/observer/stats"
 	"github.com/go-gost/core/recorder"
 	xctx "github.com/go-gost/x/ctx"
+	connwrapper "github.com/go-gost/x/limiter/conn/wrapper"
+	xlogger "github.com/go-gost/x/logger"
 )
 
 // --- Mocks ---
@@ -228,6 +233,52 @@ func TestServeAcceptsConnection(t *testing.T) {
 
 	if handled.Load() != 1 {
 		t.Errorf("handled = %d, want 1", handled.Load())
+	}
+}
+
+// gost#914: a single rejected connection must not end the accept loop. The conn
+// limiter's wrapper signals an over-limit connection by returning a plain error
+// from Accept, which the loop used to treat as fatal — so one rejection took the
+// whole service down and every later connection was refused until a restart.
+// The connection that was over the limit is refused; the service is not.
+func TestServeSurvivesRejectedConnection(t *testing.T) {
+	ln := newMockListener()
+	var handled atomic.Int32
+	h := newMockHandler(func(ctx context.Context, conn net.Conn) error {
+		handled.Add(1)
+		return nil
+	})
+	svc := NewService("test", ln, h).(*defaultService)
+
+	done := make(chan error, 1)
+	go func() { done <- svc.Serve() }()
+
+	newAddr := func(port int) *net.TCPAddr {
+		return &net.TCPAddr{IP: net.ParseIP("192.168.1.1"), Port: port}
+	}
+
+	// One connection is accepted, then the limiter rejects the next.
+	ln.connCh <- &mockConn{remoteAddr: newAddr(1234), localAddr: ln.addr}
+	ln.errCh <- connwrapper.ErrConnLimit
+
+	// The loop must still be running: a later connection has to be served.
+	ln.connCh <- &mockConn{remoteAddr: newAddr(1235), localAddr: ln.addr}
+
+	select {
+	case err := <-done:
+		t.Fatalf("accept loop exited after a rejected connection: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	ln.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("accept loop did not exit after the listener closed")
+	}
+
+	if got := handled.Load(); got != 2 {
+		t.Errorf("handled = %d, want 2 (the connection after the rejection must be served)", got)
 	}
 }
 
@@ -585,7 +636,8 @@ func TestCloseJoinsErrors(t *testing.T) {
 type closeErrHandler struct {
 	err error
 }
-func (h *closeErrHandler) Init(metadata.Metadata) error                { return nil }
+
+func (h *closeErrHandler) Init(metadata.Metadata) error { return nil }
 func (h *closeErrHandler) Handle(context.Context, net.Conn, ...handler.HandleOption) error {
 	return nil
 }
@@ -687,3 +739,61 @@ var _ observer.Observer = (*mockObserver)(nil)
 var _ stats.Stats = (*mockStats)(nil)
 var _ recorder.Recorder = (*mockRecorder)(nil)
 var _ xctx.Context = (*ctxConn)(nil)
+
+// TestServeDoesNotLogAClosedListenerAsAnError pins the classification a
+// deliberate stop depends on: a closed listener answers Accept with core's
+// listener.ErrClosed, which is how stopping a service ends, not a failure.
+// net.ErrClosed alone was not enough — that sentinel never matched it, so every
+// stop reached the log at error level and read like a crash.
+func TestServeDoesNotLogAClosedListenerAsAnError(t *testing.T) {
+	var buf bytes.Buffer
+	ln := newMockListener()
+	ln.errCh <- listener.ErrClosed
+
+	svc := NewService("test", ln, newMockHandler(nil),
+		LoggerOption(xlogger.NewLogger(
+			xlogger.OutputOption(&buf),
+			xlogger.LevelOption(logger.ErrorLevel),
+		)))
+
+	// The error still comes back to the caller: classification changes how it
+	// is reported, not what the service returns.
+	if err := svc.Serve(); !errors.Is(err, listener.ErrClosed) {
+		t.Fatalf("Serve() = %v, want the listener's error back", err)
+	}
+	if got := buf.String(); strings.Contains(got, "accept:") {
+		t.Fatalf("a closed listener reached the log at error level:\n%s", got)
+	}
+}
+
+// TestServeRetriesAClosedPipeQuietly pins both halves of the fix: the retry
+// stays (a remote listener wraps an accept failure in core's AcceptError — which
+// always claims Temporary() — to say "rebuild the transport", and a closed pipe
+// is one of the failures that recovers that way), and the *log* stops reading
+// like a hiccup. A stop arrives by the same path, so the closed error must not
+// be logged at warning level.
+func TestServeRetriesAClosedPipeQuietly(t *testing.T) {
+	var buf bytes.Buffer
+	ln := newMockListener()
+	err := listener.NewAcceptError(io.ErrClosedPipe)
+	ln.errCh <- err
+	ln.errCh <- err
+	ln.errCh <- errors.New("gave up after the retries")
+
+	svc := NewService("test", ln, newMockHandler(nil),
+		LoggerOption(xlogger.NewLogger(
+			xlogger.OutputOption(&buf),
+			xlogger.LevelOption(logger.WarnLevel),
+		)))
+
+	// Serve returns only after the queue is drained, which is what proves the
+	// closed pipe was retried rather than ending the service.
+	if got := svc.Serve(); got == nil || !strings.Contains(got.Error(), "gave up after") {
+		t.Fatalf("Serve() = %v, want the error after the retries", got)
+	}
+	// The error that really ended it is logged, as it should be; the closed pipe
+	// on the way must not be.
+	if got := buf.String(); strings.Contains(got, "closed pipe") {
+		t.Fatalf("a closed pipe was logged at warning level or above:\n%s", got)
+	}
+}

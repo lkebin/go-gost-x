@@ -1,16 +1,23 @@
 package hop
 
 import (
+	"context"
 	"io"
+	"net"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/go-gost/core/chain"
 	"github.com/go-gost/core/hop"
-
+	"github.com/go-gost/core/hosts"
 	"github.com/go-gost/core/logger"
 	"github.com/go-gost/x/config"
 	"github.com/go-gost/x/config/parsing"
 	xlogger "github.com/go-gost/x/logger"
 	mdutil "github.com/go-gost/x/metadata/util"
+	"github.com/go-gost/x/registry"
 
 	// Register connector and dialer implementations needed for node parsing.
 	_ "github.com/go-gost/x/connector/http"
@@ -142,8 +149,8 @@ func TestParseHop_NoNodesNoPlugin(t *testing.T) {
 
 func TestParseHop_WithBypass(t *testing.T) {
 	h, err := ParseHop(&config.HopConfig{
-		Name:   "bypass-hop",
-		Bypass: "bypass1",
+		Name:     "bypass-hop",
+		Bypass:   "bypass1",
 		Bypasses: []string{"bypass2", "bypass3"},
 	}, testLogger())
 	if err != nil {
@@ -182,6 +189,81 @@ func TestParseHop_WithNodeNilEntries(t *testing.T) {
 	}
 	if h == nil {
 		t.Fatal("expected non-nil hop when nodes contain nil entries")
+	}
+}
+
+func TestParseHop_GlobalNodeReference(t *testing.T) {
+	global := &config.NodeConfig{Name: "global-node", Addr: "example.com:8080"}
+	registry.NodeRegistry().Register(global.Name, global)
+	t.Cleanup(func() { registry.NodeRegistry().Unregister(global.Name) })
+
+	h, err := ParseHop(&config.HopConfig{
+		Name:  "reference-hop",
+		Nodes: []*config.NodeConfig{{Name: global.Name}},
+	}, testLogger())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	nodes := h.(hop.NodeList).Nodes()
+	if len(nodes) != 1 || nodes[0].Name != global.Name || nodes[0].Addr != global.Addr {
+		t.Fatalf("referenced nodes = %v, want node %q at %q", nodes, global.Name, global.Addr)
+	}
+}
+
+func TestParseHop_GlobalNodeReferenceNotFound(t *testing.T) {
+	_, err := ParseHop(&config.HopConfig{
+		Name:  "reference-hop",
+		Nodes: []*config.NodeConfig{{Name: "missing-global-node"}},
+	}, testLogger())
+	if err == nil {
+		t.Fatal("expected missing global node error")
+	}
+}
+
+func TestParseHop_NodeWithAdditionalFieldRemainsInline(t *testing.T) {
+	global := &config.NodeConfig{Name: "shared-name", Addr: "global.example:8080"}
+	registry.NodeRegistry().Register(global.Name, global)
+	t.Cleanup(func() { registry.NodeRegistry().Unregister(global.Name) })
+
+	h, err := ParseHop(&config.HopConfig{
+		Name: "inline-hop",
+		Nodes: []*config.NodeConfig{{
+			Name: global.Name,
+			Addr: "inline.example:8080",
+		}},
+	}, testLogger())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	nodes := h.(hop.NodeList).Nodes()
+	if len(nodes) != 1 {
+		t.Fatalf("expected 1 node, got %d", len(nodes))
+	}
+	if nodes[0].Addr != "inline.example:8080" {
+		t.Fatalf("node addr = %q, want inline node address", nodes[0].Addr)
+	}
+}
+
+func TestParseHop_GlobalNodeCreatesIndependentRuntimeNodes(t *testing.T) {
+	global := &config.NodeConfig{Name: "independent-node", Addr: "example.com:8080"}
+	registry.NodeRegistry().Register(global.Name, global)
+	t.Cleanup(func() { registry.NodeRegistry().Unregister(global.Name) })
+
+	parse := func(name string) *chain.Node {
+		h, err := ParseHop(&config.HopConfig{
+			Name: name, Nodes: []*config.NodeConfig{{Name: global.Name}},
+		}, testLogger())
+		if err != nil {
+			t.Fatalf("ParseHop: %v", err)
+		}
+		return h.(hop.NodeList).Nodes()[0]
+	}
+
+	if first, second := parse("hop-1"), parse("hop-2"); first == second {
+		t.Fatal("global node references must create independent runtime nodes")
+	}
+	if global.Connector != nil || global.Dialer != nil {
+		t.Fatal("parsing a reference must not mutate the global definition")
 	}
 }
 
@@ -425,5 +507,71 @@ func TestParseHop_NodeResolverHostsInheritance(t *testing.T) {
 	nodes := h.(hop.NodeList).Nodes()
 	if len(nodes) != 1 {
 		t.Fatalf("expected 1 node, got %d", len(nodes))
+	}
+}
+
+// staticHostMapper is a hosts.HostMapper with a fixed answer. Unlike
+// xhosts.NewHostMapper it has no background reload goroutine, so lookups are
+// deterministic in tests.
+type staticHostMapper struct {
+	ips []net.IP
+}
+
+func (m *staticHostMapper) Lookup(ctx context.Context, network, host string, opts ...hosts.Option) ([]net.IP, bool) {
+	return m.ips, true
+}
+
+// waitHopNodes polls until the hop reports at least n nodes. Nodes from file,
+// Redis, and HTTP sources are loaded asynchronously by the hop's reload
+// goroutine, so tests must wait for the first reload to complete.
+func waitHopNodes(t *testing.T, h hop.Hop, n int) []*chain.Node {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		nodes := h.(hop.NodeList).Nodes()
+		if len(nodes) >= n {
+			return nodes
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %d loaded nodes, got %d", n, len(nodes))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestParseHop_FileNodeInheritsHosts is a regression test for
+// https://github.com/go-gost/gost/issues/924: nodes loaded from a hop file
+// source must inherit the hop-level hosts mapper, just like inline nodes do.
+func TestParseHop_FileNodeInheritsHosts(t *testing.T) {
+	const hostsName = "hop-file-hosts"
+	mapper := &staticHostMapper{ips: []net.IP{net.ParseIP("10.9.8.7")}}
+	if err := registry.HostsRegistry().Register(hostsName, mapper); err != nil {
+		t.Fatalf("register hosts mapper: %v", err)
+	}
+	t.Cleanup(func() { registry.HostsRegistry().Unregister(hostsName) })
+
+	path := filepath.Join(t.TempDir(), "nodes.json")
+	if err := os.WriteFile(path, []byte(`[{"name":"file-node","addr":"node.example:8080"}]`), 0o644); err != nil {
+		t.Fatalf("write nodes file: %v", err)
+	}
+
+	h, err := ParseHop(&config.HopConfig{
+		Name:  "file-hosts-hop",
+		Hosts: hostsName,
+		File:  &config.FileLoader{Path: path},
+	}, testLogger())
+	if err != nil {
+		t.Fatalf("ParseHop: %v", err)
+	}
+	defer h.(io.Closer).Close()
+
+	nodes := waitHopNodes(t, h, 1)
+	hm := nodes[0].Options().HostMapper
+	if hm == nil {
+		t.Fatal("file-loaded node did not inherit the hop hosts mapper")
+	}
+	ips, ok := hm.Lookup(context.Background(), "ip", "node.example")
+	if !ok || len(ips) != 1 || !ips[0].Equal(net.ParseIP("10.9.8.7")) {
+		t.Fatalf("Lookup() = %v, %v; want 10.9.8.7", ips, ok)
 	}
 }

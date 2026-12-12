@@ -18,10 +18,26 @@ import (
 	"github.com/go-gost/core/metadata"
 	"github.com/go-gost/core/routing"
 	xchain "github.com/go-gost/x/chain"
+	"github.com/go-gost/x/config"
+	"github.com/go-gost/x/config/parsing"
+	node_parser "github.com/go-gost/x/config/parsing/node"
 	xlogger "github.com/go-gost/x/logger"
 	xmd "github.com/go-gost/x/metadata"
+	mdutil "github.com/go-gost/x/metadata/util"
 	"github.com/go-gost/x/registry"
+	xrouting "github.com/go-gost/x/routing"
+	xselector "github.com/go-gost/x/selector"
 )
+
+// mustMatcher parses a matcher DSL rule, failing the test on error.
+func mustMatcher(t *testing.T, rule string) routing.Matcher {
+	t.Helper()
+	m, err := xrouting.NewMatcher(rule)
+	if err != nil {
+		t.Fatalf("NewMatcher(%q): %v", rule, err)
+	}
+	return m
+}
 
 // --- Mock types ---
 
@@ -549,6 +565,110 @@ func TestSelect_EqualPriorityDoesNotShortcut(t *testing.T) {
 	}
 }
 
+// TestSelect_FailCodesHighPriorityNode reproduces the reverse-proxy failCodes
+// bug: a node with a stricter (longer) matcher wins by auto-computed priority,
+// so the priority shortcut selected it directly and bypassed the FailFilter —
+// a node marked failed by http.failCodes could never be excluded, so failover
+// never happened. After the fix, marking the high-priority node makes Select
+// fall through to the healthy lower-priority node.
+func TestSelect_FailCodesHighPriorityNode(t *testing.T) {
+	// highPriority: stricter matcher -> longer rule -> higher auto priority.
+	highPriority := chain.NewNode("high", "127.0.0.1:8080",
+		chain.MatcherNodeOption(&testMatcher{match: true}),
+		chain.PriorityNodeOption(100), // simulates len(longer-rule)
+	)
+	// healthy: less specific matcher -> lower priority.
+	healthy := chain.NewNode("healthy", "127.0.0.1:9090",
+		chain.MatcherNodeOption(&testMatcher{match: true}),
+		chain.PriorityNodeOption(10),
+	)
+
+	sel := xselector.NewSelector[*chain.Node](
+		xselector.FIFOStrategy[*chain.Node](),
+		xselector.FailFilter[*chain.Node](1, 60*time.Second),
+	)
+
+	h := newTestHop(NodeOption(highPriority, healthy), SelectorOption(sel),
+		FailFilterSettingsOption(1, 60*time.Second))
+	defer h.Close()
+
+	// Before marking: high-priority node wins via the shortcut.
+	node := h.Select(context.Background())
+	if node == nil {
+		t.Fatal("expected node, got nil")
+	}
+	if node.Name != "high" {
+		t.Fatalf("expected 'high' (higher priority) before marking, got %q", node.Name)
+	}
+
+	// Simulate http.failCodes marking the high-priority node failed (429/5xx).
+	highPriority.Marker().Mark()
+
+	// After marking: Select must fall through to the healthy node.
+	node = h.Select(context.Background())
+	if node == nil {
+		t.Fatal("expected a node after marking, got nil")
+	}
+	if node.Name != "healthy" {
+		t.Fatalf("expected 'healthy' (marked node excluded by FailFilter), got %q", node.Name)
+	}
+}
+
+// TestSelect_SingleNodeFailedLastResort: with all candidates failed, Select
+// falls back to the first matching node (best effort) instead of returning
+// nil — a transient failure (e.g. one 429) must not take a lone-node hop
+// fully down. A successful dial in the caller resets the marker.
+func TestSelect_SingleNodeFailedLastResort(t *testing.T) {
+	only := chain.NewNode("only", "127.0.0.1:8080")
+	h := newTestHop(NodeOption(only))
+	defer h.Close()
+
+	only.Marker().Mark()
+
+	node := h.Select(context.Background())
+	if node == nil || node.Name != "only" {
+		t.Fatalf("expected last-resort node 'only', got %v", node)
+	}
+}
+
+// TestSelect_AllFailedLastResort: when every candidate is marked failed, the
+// first matching node is still returned as a best-effort fallback.
+func TestSelect_AllFailedLastResort(t *testing.T) {
+	n1 := chain.NewNode("n1", "127.0.0.1:8080")
+	n2 := chain.NewNode("n2", "127.0.0.1:9090")
+	h := newTestHop(NodeOption(n1, n2))
+	defer h.Close()
+
+	n1.Marker().Mark()
+	n2.Marker().Mark()
+
+	node := h.Select(context.Background())
+	if node == nil {
+		t.Fatal("expected a last-resort node, got nil")
+	}
+	if node.Name != "n1" && node.Name != "n2" {
+		t.Fatalf("expected n1 or n2, got %q", node.Name)
+	}
+}
+
+// TestSelect_AllFailedNoMatchReturnsNil: the last resort must still respect
+// the matcher gates — a request matching no node yields nil even when nodes
+// are marked failed (no route, not a fallback target).
+func TestSelect_AllFailedNoMatchReturnsNil(t *testing.T) {
+	only := chain.NewNode("only", "127.0.0.1:8080",
+		chain.MatcherNodeOption(&testMatcher{match: false}),
+	)
+	h := newTestHop(NodeOption(only))
+	defer h.Close()
+
+	only.Marker().Mark()
+
+	node := h.Select(context.Background())
+	if node != nil {
+		t.Fatalf("expected nil (no node matches), got %q", node.Name)
+	}
+}
+
 func TestSelect_NilNodesSkipped(t *testing.T) {
 	h := newTestHop()
 	defer h.Close()
@@ -564,259 +684,12 @@ func TestSelect_NilNodesSkipped(t *testing.T) {
 }
 
 // =============================================================================
-// isEligible tests
+// Select with matcher integration tests
 // =============================================================================
 
-func TestIsEligible_NilNode(t *testing.T) {
-	ch := &chainHop{logger: xlogger.Nop()}
-	if ch.isEligible(nil, &hop.SelectOptions{}) {
-		t.Error("expected false for nil node")
-	}
-}
-
-func TestIsEligible_NoFilter(t *testing.T) {
-	ch := &chainHop{logger: xlogger.Nop()}
-	n := chain.NewNode("n1", "127.0.0.1:8080")
-	if !ch.isEligible(n, &hop.SelectOptions{}) {
-		t.Error("expected true when no filter")
-	}
-}
-
-func TestIsEligible_HostMatch(t *testing.T) {
-	ch := &chainHop{logger: xlogger.Nop()}
-	n := chain.NewNode("n1", "127.0.0.1:8080")
-	n.Options().Filter = &chain.NodeFilterSettings{Host: "example.com"}
-	if !ch.isEligible(n, &hop.SelectOptions{Host: "example.com"}) {
-		t.Error("expected true for matching host")
-	}
-}
-
-func TestIsEligible_HostMismatch(t *testing.T) {
-	ch := &chainHop{logger: xlogger.Nop()}
-	n := chain.NewNode("n1", "127.0.0.1:8080")
-	n.Options().Filter = &chain.NodeFilterSettings{Host: "example.com"}
-	if ch.isEligible(n, &hop.SelectOptions{Host: "other.com"}) {
-		t.Error("expected false for mismatching host")
-	}
-}
-
-func TestIsEligible_ProtocolMatch(t *testing.T) {
-	ch := &chainHop{logger: xlogger.Nop()}
-	n := chain.NewNode("n1", "127.0.0.1:8080")
-	n.Options().Filter = &chain.NodeFilterSettings{Protocol: "http"}
-	if !ch.isEligible(n, &hop.SelectOptions{Protocol: "http"}) {
-		t.Error("expected true for matching protocol")
-	}
-}
-
-func TestIsEligible_ProtocolMismatch(t *testing.T) {
-	ch := &chainHop{logger: xlogger.Nop()}
-	n := chain.NewNode("n1", "127.0.0.1:8080")
-	n.Options().Filter = &chain.NodeFilterSettings{Protocol: "http"}
-	if ch.isEligible(n, &hop.SelectOptions{Protocol: "socks5"}) {
-		t.Error("expected false for mismatching protocol")
-	}
-}
-
-func TestIsEligible_PathMatch(t *testing.T) {
-	ch := &chainHop{logger: xlogger.Nop()}
-	n := chain.NewNode("n1", "127.0.0.1:8080")
-	n.Options().Filter = &chain.NodeFilterSettings{Path: "/api"}
-	if !ch.isEligible(n, &hop.SelectOptions{Path: "/api/v1/users"}) {
-		t.Error("expected true for matching path prefix")
-	}
-}
-
-func TestIsEligible_PathMismatch(t *testing.T) {
-	ch := &chainHop{logger: xlogger.Nop()}
-	n := chain.NewNode("n1", "127.0.0.1:8080")
-	n.Options().Filter = &chain.NodeFilterSettings{Path: "/api"}
-	if ch.isEligible(n, &hop.SelectOptions{Path: "/other/route"}) {
-		t.Error("expected false for mismatching path")
-	}
-}
-
-func TestIsEligible_AllFiltersMustPass(t *testing.T) {
-	ch := &chainHop{logger: xlogger.Nop()}
-	n := chain.NewNode("n1", "127.0.0.1:8080")
-	n.Options().Filter = &chain.NodeFilterSettings{
-		Host:     "example.com",
-		Protocol: "http",
-	}
-	if ch.isEligible(n, &hop.SelectOptions{Host: "example.com", Protocol: "socks5"}) {
-		t.Error("expected false: host matches but protocol doesn't")
-	}
-}
-
-// =============================================================================
-// checkHost tests
-// =============================================================================
-
-func TestCheckHost_EmptyFilter(t *testing.T) {
-	ch := &chainHop{logger: xlogger.Nop()}
-	n := chain.NewNode("n1", "127.0.0.1:8080")
-	if !ch.checkHost("anything.com", n) {
-		t.Error("expected true when no host filter")
-	}
-}
-
-func TestCheckHost_ExactMatch(t *testing.T) {
-	ch := &chainHop{logger: xlogger.Nop()}
-	n := chain.NewNode("n1", "127.0.0.1:8080")
-	n.Options().Filter = &chain.NodeFilterSettings{Host: "example.com"}
-	if !ch.checkHost("example.com", n) {
-		t.Error("expected true for exact host match")
-	}
-}
-
-func TestCheckHost_WildcardMatch(t *testing.T) {
-	ch := &chainHop{logger: xlogger.Nop()}
-	n := chain.NewNode("n1", "127.0.0.1:8080")
-	n.Options().Filter = &chain.NodeFilterSettings{Host: ".example.com"}
-	if !ch.checkHost("sub.example.com", n) {
-		t.Error("expected true for wildcard host match")
-	}
-}
-
-func TestCheckHost_WildcardNoMatch(t *testing.T) {
-	ch := &chainHop{logger: xlogger.Nop()}
-	n := chain.NewNode("n1", "127.0.0.1:8080")
-	n.Options().Filter = &chain.NodeFilterSettings{Host: ".example.com"}
-	if ch.checkHost("other.net", n) {
-		t.Error("expected false for non-matching wildcard")
-	}
-}
-
-func TestCheckHost_EmptyInputHost(t *testing.T) {
-	ch := &chainHop{logger: xlogger.Nop()}
-	n := chain.NewNode("n1", "127.0.0.1:8080")
-	n.Options().Filter = &chain.NodeFilterSettings{Host: "example.com"}
-	if ch.checkHost("", n) {
-		t.Error("expected false when input host is empty and filter is set")
-	}
-}
-
-func TestCheckHost_StripPort(t *testing.T) {
-	ch := &chainHop{logger: xlogger.Nop()}
-	n := chain.NewNode("n1", "127.0.0.1:8080")
-	n.Options().Filter = &chain.NodeFilterSettings{Host: "example.com"}
-	if !ch.checkHost("example.com:443", n) {
-		t.Error("expected true after stripping port")
-	}
-}
-
-func TestCheckHost_IPWithPort(t *testing.T) {
-	ch := &chainHop{logger: xlogger.Nop()}
-	n := chain.NewNode("n1", "127.0.0.1:8080")
-	n.Options().Filter = &chain.NodeFilterSettings{Host: "192.168.1.1"}
-	if !ch.checkHost("192.168.1.1:3128", n) {
-		t.Error("expected true for IP with port")
-	}
-}
-
-func TestCheckHost_IPv6WithPort(t *testing.T) {
-	ch := &chainHop{logger: xlogger.Nop()}
-	n := chain.NewNode("n1", "127.0.0.1:8080")
-	n.Options().Filter = &chain.NodeFilterSettings{Host: "::1"}
-	if !ch.checkHost("[::1]:8080", n) {
-		t.Error("expected true for bracketed IPv6 with port")
-	}
-}
-
-func TestCheckHost_NoMatch(t *testing.T) {
-	ch := &chainHop{logger: xlogger.Nop()}
-	n := chain.NewNode("n1", "127.0.0.1:8080")
-	n.Options().Filter = &chain.NodeFilterSettings{Host: "example.com"}
-	if ch.checkHost("other.com", n) {
-		t.Error("expected false for non-matching host")
-	}
-}
-
-// =============================================================================
-// checkProtocol tests
-// =============================================================================
-
-func TestCheckProtocol_EmptyFilter(t *testing.T) {
-	ch := &chainHop{logger: xlogger.Nop()}
-	n := chain.NewNode("n1", "127.0.0.1:8080")
-	if !ch.checkProtocol("http", n) {
-		t.Error("expected true when no protocol filter")
-	}
-}
-
-func TestCheckProtocol_Match(t *testing.T) {
-	ch := &chainHop{logger: xlogger.Nop()}
-	n := chain.NewNode("n1", "127.0.0.1:8080")
-	n.Options().Filter = &chain.NodeFilterSettings{Protocol: "http"}
-	if !ch.checkProtocol("http", n) {
-		t.Error("expected true for matching protocol")
-	}
-}
-
-func TestCheckProtocol_NoMatch(t *testing.T) {
-	ch := &chainHop{logger: xlogger.Nop()}
-	n := chain.NewNode("n1", "127.0.0.1:8080")
-	n.Options().Filter = &chain.NodeFilterSettings{Protocol: "socks5"}
-	if ch.checkProtocol("http", n) {
-		t.Error("expected false for non-matching protocol")
-	}
-}
-
-// =============================================================================
-// checkPath tests
-// =============================================================================
-
-func TestCheckPath_EmptyFilter(t *testing.T) {
-	ch := &chainHop{logger: xlogger.Nop()}
-	n := chain.NewNode("n1", "127.0.0.1:8080")
-	if !ch.checkPath("/any/path", n) {
-		t.Error("expected true when no path filter")
-	}
-}
-
-func TestCheckPath_PrefixMatch(t *testing.T) {
-	ch := &chainHop{logger: xlogger.Nop()}
-	n := chain.NewNode("n1", "127.0.0.1:8080")
-	n.Options().Filter = &chain.NodeFilterSettings{Path: "/api"}
-	if !ch.checkPath("/api/v1/users", n) {
-		t.Error("expected true for prefix match")
-	}
-}
-
-func TestCheckPath_ExactMatch(t *testing.T) {
-	ch := &chainHop{logger: xlogger.Nop()}
-	n := chain.NewNode("n1", "127.0.0.1:8080")
-	n.Options().Filter = &chain.NodeFilterSettings{Path: "/api"}
-	if !ch.checkPath("/api", n) {
-		t.Error("expected true for exact match (prefix of self)")
-	}
-}
-
-func TestCheckPath_NoMatch(t *testing.T) {
-	ch := &chainHop{logger: xlogger.Nop()}
-	n := chain.NewNode("n1", "127.0.0.1:8080")
-	n.Options().Filter = &chain.NodeFilterSettings{Path: "/api"}
-	if ch.checkPath("/other", n) {
-		t.Error("expected false for non-prefix match")
-	}
-}
-
-func TestCheckPath_ShorterInput(t *testing.T) {
-	ch := &chainHop{logger: xlogger.Nop()}
-	n := chain.NewNode("n1", "127.0.0.1:8080")
-	n.Options().Filter = &chain.NodeFilterSettings{Path: "/api"}
-	if ch.checkPath("/ap", n) {
-		t.Error("expected false when input is shorter than filter prefix")
-	}
-}
-
-// =============================================================================
-// Select with filter integration tests
-// =============================================================================
-
-func TestSelect_FilterHost_Match(t *testing.T) {
+func TestSelect_MatcherHost_Match(t *testing.T) {
 	n1 := chain.NewNode("n1", "127.0.0.1:8080")
-	n1.Options().Filter = &chain.NodeFilterSettings{Host: "example.com"}
+	n1.Options().Matcher = mustMatcher(t, "Host(`example.com`)")
 	h := newTestHop(NodeOption(n1))
 	defer h.Close()
 
@@ -826,9 +699,9 @@ func TestSelect_FilterHost_Match(t *testing.T) {
 	}
 }
 
-func TestSelect_FilterHost_NoMatch(t *testing.T) {
+func TestSelect_MatcherHost_NoMatch(t *testing.T) {
 	n1 := chain.NewNode("n1", "127.0.0.1:8080")
-	n1.Options().Filter = &chain.NodeFilterSettings{Host: "example.com"}
+	n1.Options().Matcher = mustMatcher(t, "Host(`example.com`)")
 	n2 := chain.NewNode("n2", "127.0.0.1:9090")
 	h := newTestHop(NodeOption(n1, n2))
 	defer h.Close()
@@ -842,9 +715,9 @@ func TestSelect_FilterHost_NoMatch(t *testing.T) {
 	}
 }
 
-func TestSelect_FilterProtocol_Match(t *testing.T) {
+func TestSelect_MatcherProtocol_Match(t *testing.T) {
 	n1 := chain.NewNode("n1", "127.0.0.1:8080")
-	n1.Options().Filter = &chain.NodeFilterSettings{Protocol: "http"}
+	n1.Options().Matcher = mustMatcher(t, "Proto(`http`)")
 	h := newTestHop(NodeOption(n1))
 	defer h.Close()
 
@@ -854,9 +727,9 @@ func TestSelect_FilterProtocol_Match(t *testing.T) {
 	}
 }
 
-func TestSelect_FilterProtocol_NoMatch(t *testing.T) {
+func TestSelect_MatcherProtocol_NoMatch(t *testing.T) {
 	n1 := chain.NewNode("n1", "127.0.0.1:8080")
-	n1.Options().Filter = &chain.NodeFilterSettings{Protocol: "http"}
+	n1.Options().Matcher = mustMatcher(t, "Proto(`http`)")
 	n2 := chain.NewNode("n2", "127.0.0.1:9090")
 	h := newTestHop(NodeOption(n1, n2))
 	defer h.Close()
@@ -867,6 +740,39 @@ func TestSelect_FilterProtocol_NoMatch(t *testing.T) {
 	}
 	if node.Name != "n2" {
 		t.Errorf("expected 'n2' (n1 protocol mismatch), got %q", node.Name)
+	}
+}
+
+func TestSelect_MatcherWildcardHost_MatchesApexAndSubdomain(t *testing.T) {
+	// filter `.example.com` (legacy wildcard) matches apex AND subdomains;
+	// the converter emits `Host(example.com) || Host(.example.com)`.
+	n1 := chain.NewNode("n1", "127.0.0.1:8080")
+	n1.Options().Matcher = mustMatcher(t, "Host(`example.com`) || Host(`.example.com`)")
+	n2 := chain.NewNode("n2", "127.0.0.1:9090")
+	h := newTestHop(NodeOption(n1, n2))
+	defer h.Close()
+
+	for _, host := range []string{"example.com", "sub.example.com", "a.b.example.com"} {
+		node := h.Select(context.Background(), hop.HostSelectOption(host))
+		if node == nil || node.Name != "n1" {
+			t.Errorf("expected n1 for host %q, got %v", host, node)
+		}
+	}
+}
+
+func TestSelect_MatcherWildcardHost_NoSubdomainMatch(t *testing.T) {
+	n1 := chain.NewNode("n1", "127.0.0.1:8080")
+	n1.Options().Matcher = mustMatcher(t, "Host(`example.com`) || Host(`.example.com`)")
+	n2 := chain.NewNode("n2", "127.0.0.1:9090")
+	h := newTestHop(NodeOption(n1, n2))
+	defer h.Close()
+
+	node := h.Select(context.Background(), hop.HostSelectOption("other.net"))
+	if node == nil {
+		t.Fatal("expected node, got nil")
+	}
+	if node.Name != "n2" {
+		t.Errorf("expected 'n2' (n1 host mismatch), got %q", node.Name)
 	}
 }
 
@@ -1134,6 +1040,24 @@ func TestParseNode_ValidJSON(t *testing.T) {
 	}
 }
 
+func TestParseNode_GlobalReference(t *testing.T) {
+	const name = "reloaded-global-node"
+	registry.NodeRegistry().Register(name, &config.NodeConfig{
+		Name: name,
+		Addr: "10.0.0.2:8080",
+	})
+	t.Cleanup(func() { registry.NodeRegistry().Unregister(name) })
+
+	ch := &chainHop{logger: xlogger.Nop(), options: options{name: "test-hop"}}
+	nodes, err := ch.parseNode(strings.NewReader(`[{"name":"reloaded-global-node"}]`))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(nodes) != 1 || nodes[0].Name != name || nodes[0].Addr != "10.0.0.2:8080" {
+		t.Fatalf("unexpected nodes: %+v", nodes)
+	}
+}
+
 func TestParseNode_EmptyArray(t *testing.T) {
 	ch := &chainHop{logger: xlogger.Nop()}
 	r := strings.NewReader(`[]`)
@@ -1316,14 +1240,13 @@ func TestSelect_OnlyNegativePriorities(t *testing.T) {
 }
 
 // =============================================================================
-// Select with backup node (empty host filter means backup)
+// Select with catch-all node (no matcher = unconditional candidate)
 // =============================================================================
 
-func TestSelect_BackupNode_HostFilterEmpty(t *testing.T) {
-	n1 := chain.NewNode("n1", "127.0.0.1:8080")
-	n1.Options().Filter = &chain.NodeFilterSettings{Host: ""}
+func TestSelect_CatchAllNode_TakesOverOnNoMatch(t *testing.T) {
+	n1 := chain.NewNode("n1", "127.0.0.1:8080") // no matcher: catch-all
 	n2 := chain.NewNode("n2", "127.0.0.1:9090")
-	n2.Options().Filter = &chain.NodeFilterSettings{Host: "specific.com"}
+	n2.Options().Matcher = mustMatcher(t, "Host(`specific.com`)")
 	h := newTestHop(NodeOption(n1, n2))
 	defer h.Close()
 
@@ -1332,15 +1255,14 @@ func TestSelect_BackupNode_HostFilterEmpty(t *testing.T) {
 		t.Fatal("expected node, got nil")
 	}
 	if node.Name != "n1" {
-		t.Errorf("expected 'n1' (backup), got %q", node.Name)
+		t.Errorf("expected 'n1' (catch-all), got %q", node.Name)
 	}
 }
 
 func TestSelect_SpecificHostNodeWins(t *testing.T) {
-	n1 := chain.NewNode("n1", "127.0.0.1:8080")
-	n1.Options().Filter = &chain.NodeFilterSettings{Host: ""}
+	n1 := chain.NewNode("n1", "127.0.0.1:8080") // no matcher: catch-all
 	n2 := chain.NewNode("n2", "127.0.0.1:9090")
-	n2.Options().Filter = &chain.NodeFilterSettings{Host: "specific.com"}
+	n2.Options().Matcher = mustMatcher(t, "Host(`specific.com`)")
 	h := newTestHop(NodeOption(n1, n2))
 	defer h.Close()
 
@@ -1437,5 +1359,55 @@ func TestChainHopCloseClosesNodeTransport(t *testing.T) {
 	}
 	if d.closed != 1 {
 		t.Fatalf("dialer closed %d times, want 1", d.closed)
+	}
+}
+
+// TestParseNode_InheritsHopDefaults verifies that nodes loaded at runtime from
+// file/Redis/HTTP sources inherit the hop-level resolver, hosts mapper, and
+// connection metadata, matching the behavior of inline hop nodes.
+func TestParseNode_InheritsHopDefaults(t *testing.T) {
+	ch := &chainHop{
+		logger: xlogger.Nop(),
+		options: options{
+			name: "test-hop",
+			nodeDefaults: node_parser.HopDefaults{
+				Resolver:      "hop-resolver",
+				Hosts:         "hop-hosts",
+				Interface:     "eth9",
+				SoMark:        4321,
+				ProxyProtocol: 2,
+				Netns:         "testns",
+			},
+		},
+	}
+
+	nodes, err := ch.parseNode(strings.NewReader(`[{"name":"loaded","addr":"node.example:8080"}]`))
+	if err != nil {
+		t.Fatalf("parseNode: %v", err)
+	}
+	if len(nodes) != 1 {
+		t.Fatalf("expected 1 node, got %d", len(nodes))
+	}
+
+	opts := nodes[0].Options()
+	if opts.HostMapper == nil {
+		t.Error("loaded node did not inherit the hop hosts mapper")
+	}
+	if opts.Resolver == nil {
+		t.Error("loaded node did not inherit the hop resolver")
+	}
+
+	md := nodes[0].Metadata()
+	if got := mdutil.GetString(md, parsing.MDKeyInterface); got != "eth9" {
+		t.Errorf("interface = %q, want eth9", got)
+	}
+	if got := mdutil.GetInt(md, parsing.MDKeySoMark); got != 4321 {
+		t.Errorf("so_mark = %d, want 4321", got)
+	}
+	if got := mdutil.GetInt(md, parsing.MDKeyProxyProtocol); got != 2 {
+		t.Errorf("proxyProtocol = %d, want 2", got)
+	}
+	if got := mdutil.GetString(md, parsing.MDKeyNetns); got != "testns" {
+		t.Errorf("netns = %q, want testns", got)
 	}
 }

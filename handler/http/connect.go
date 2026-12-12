@@ -78,12 +78,14 @@ func (h *httpHandler) handleConnect(ctx context.Context, conn net.Conn, ro *xrec
 	}
 
 	if h.md.sniffing {
-		snifferHandled, err = h.sniffAndHandle(ctx, conn, cc, ro, log)
+		snifferHandled, err = h.sniffAndHandle(ictx.ContextWithSession(ctx, nil), conn, cc, ro, log)
 		if snifferHandled {
 			ro.Time = time.Time{}
 			return err
 		}
 	}
+
+	ictx.SessionFromContext(ctx).Start(*ro)
 
 	start := time.Now()
 	log.Infof("%s <-> %s", conn.RemoteAddr(), addr)
@@ -128,35 +130,14 @@ func (h *httpHandler) sniffAndHandle(ctx context.Context, conn net.Conn, cc net.
 	sniffer := h.sniffer.Build()
 
 	conn = xnet.NewReadWriteConn(br, conn, conn)
-	switch proto {
-	case sniffing.ProtoHTTP:
-		return true, sniffer.HandleHTTP(ctx, "tcp", conn,
-			sniffing.WithService(h.options.Service),
-			sniffing.WithDial(dial),
-			sniffing.WithDialTLS(dialTLS),
-			sniffing.WithBypass(h.options.Bypass),
-			sniffing.WithRecorderObject(ro),
-			sniffing.WithLog(log),
-		)
-	case sniffing.ProtoTLS:
-		return true, sniffer.HandleTLS(ctx, "tcp", conn,
-			sniffing.WithService(h.options.Service),
-			sniffing.WithDial(dial),
-			sniffing.WithDialTLS(dialTLS),
-			sniffing.WithBypass(h.options.Bypass),
-			sniffing.WithRecorderObject(ro),
-			sniffing.WithLog(log),
-		)
-	case sniffing.ProtoRedis:
-		return true, sniffer.HandleRedis(ctx, "tcp", conn,
-			sniffing.WithService(h.options.Service),
-			sniffing.WithDial(dial),
-			sniffing.WithRecorderObject(ro),
-			sniffing.WithLog(log),
-		)
-	}
-
-	return false, nil
+	return sniffing.Dispatch(sniffer, ctx, "tcp", conn, proto,
+		sniffing.WithService(h.options.Service),
+		sniffing.WithDial(dial),
+		sniffing.WithDialTLS(dialTLS),
+		sniffing.WithBypass(h.options.Bypass),
+		sniffing.WithRecorderObject(ro),
+		sniffing.WithLog(log),
+	)
 }
 
 // dial establishes an upstream connection through the proxy chain router.
@@ -235,6 +216,7 @@ type SnifferBuilder struct {
 	Websocket           bool
 	WebsocketSampleRate float64
 	Recorder            recorder.Recorder
+	SessionRecorder     *xrecorder.SessionRecorder
 	RecorderOptions     *recorder.Options
 	Certificate         *x509.Certificate
 	PrivateKey          crypto.PrivateKey
@@ -255,6 +237,7 @@ func (b *SnifferBuilder) Build() *sniffing.Sniffer {
 		Websocket:           b.Websocket,
 		WebsocketSampleRate: b.WebsocketSampleRate,
 		Recorder:            b.Recorder,
+		SessionRecorder:     b.SessionRecorder,
 		RecorderOptions:     b.RecorderOptions,
 		Certificate:         b.Certificate,
 		PrivateKey:          b.PrivateKey,

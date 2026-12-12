@@ -191,17 +191,21 @@ func (h *transportHandler) handleTCPConn(originConn adapter.TCPConn) {
 		dial := func(ctx context.Context, network, address string) (net.Conn, error) {
 			var cc net.Conn
 			var err error
+			// The host this call routes by, kept per call: an HTTP/2 connection
+			// dials from one goroutine per stream.
+			var host string
 			if address != "" {
-				host, _, _ := net.SplitHostPort(address)
-				if host == "" {
-					host = address
+				name, _, _ := net.SplitHostPort(address)
+				if name == "" {
+					name = address
 				}
 				_, port, _ := net.SplitHostPort(dstAddr.String())
-				address = net.JoinHostPort(strings.Trim(host, "[]"), port)
+				host = net.JoinHostPort(strings.Trim(name, "[]"), port)
+				address = host
 				ro.Host = address
 
 				var buf bytes.Buffer
-				cc, err = h.opts.Router.Dial(ictx.ContextWithBuffer(ctx, &buf), network, address)
+				cc, err = h.opts.Router.Dial(ictx.ContextWithRecorderObject(ictx.ContextWithBuffer(ctx, &buf), ro), network, address)
 				ro.Route = buf.String()
 				if err != nil && !h.sniffingFallback {
 					return nil, err
@@ -209,8 +213,13 @@ func (h *transportHandler) handleTCPConn(originConn adapter.TCPConn) {
 			}
 
 			if cc == nil {
+				// A fallback that dials the destination IP must still be
+				// decided by the host the flow was sniffed for.
+				if host != "" {
+					ctx = ictx.ContextWithRouteHost(ctx, host)
+				}
 				var buf bytes.Buffer
-				cc, err = h.opts.Router.Dial(ictx.ContextWithBuffer(ctx, &buf), network, dstAddr.String())
+				cc, err = h.opts.Router.Dial(ictx.ContextWithRecorderObject(ictx.ContextWithBuffer(ctx, &buf), ro), network, dstAddr.String())
 				ro.Route = buf.String()
 				ro.Host = dstAddr.String()
 			}
@@ -260,7 +269,7 @@ func (h *transportHandler) handleTCPConn(originConn adapter.TCPConn) {
 	}
 
 	var buf bytes.Buffer
-	cc, err := h.opts.Router.Dial(ictx.ContextWithBuffer(ctx, &buf), network, dstAddr.String())
+	cc, err := h.opts.Router.Dial(ictx.ContextWithRecorderObject(ictx.ContextWithBuffer(ctx, &buf), ro), network, dstAddr.String())
 	ro.Route = buf.String()
 	if err != nil {
 		log.Errorf("dial %s: %v", dstAddr.String(), err)
@@ -340,7 +349,7 @@ func (h *transportHandler) handleUDPConn(uc adapter.UDPConn) {
 		}).Infof("%s >< %s", remoteAddr.String(), dstAddr.String())
 	}()
 
-	cc, err := h.opts.Router.Dial(ctx, "udp", dstAddr.String())
+	cc, err := h.opts.Router.Dial(ictx.ContextWithRecorderObject(ctx, ro), "udp", dstAddr.String())
 	if err != nil {
 		log.Errorf("dial %s: %v", dstAddr.String(), err)
 		return

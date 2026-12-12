@@ -32,8 +32,8 @@ func (h *Sniffer) serveH2(ctx context.Context, conn net.Conn, ho *HandleOptions)
 		return errors.New("h2: invalid client preface")
 	}
 
-	ro := ho.recorderObject
-	log := ho.log
+	ro := ho.RecorderObject
+	log := ho.Log
 
 	ro.Time = time.Time{}
 
@@ -62,6 +62,7 @@ func (h *Sniffer) serveH2(ctx context.Context, conn net.Conn, ho *HandleOptions)
 			recorderOptions: h.RecorderOptions,
 			recorderObject:  ro,
 			log:             log,
+			handleOptions:   ho,
 		},
 	})
 	return nil
@@ -75,6 +76,7 @@ type h2Handler struct {
 	recorderOptions *recorder.Options
 	recorderObject  *xrecorder.HandlerRecorderObject
 	log             logger.Logger
+	handleOptions   *HandleOptions
 }
 
 func (h *h2Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -120,6 +122,15 @@ func (h *h2Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		log.Trace(string(dump))
 	}
 
+	// Every stream carries its own :authority and reaches its own upstream,
+	// so each one is authorized on its own. The connection was never checked
+	// against a hostname rule.
+	if err = h.handleOptions.CheckBypass(r.Context(), "tcp", normalizeHost(r.Host, "443")); err != nil {
+		log.Debug("bypass: ", r.Host)
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+
 	url := r.URL
 	url.Scheme = "https"
 	url.Host = r.Host
@@ -163,15 +174,23 @@ func (h *h2Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	h.setHeader(w, resp.Header)
 	w.WriteHeader(resp.StatusCode)
+	// Send the header and each body piece at once: the HTTP/2 server holds writes in a 4 KB buffer,
+	// which delays streamed responses (SSE) until the buffer fills or the body ends.
+	fw := flushWriter{w}
+	fw.Flush()
 
 	if bodySize := clampBodySize(h.recorderOptions); bodySize > 0 {
 		respBody := xhttp.NewBody(resp.Body, bodySize)
 		resp.Body = respBody
-		_, _ = io.Copy(w, resp.Body)
+		_, err = io.Copy(fw, resp.Body)
 		ro.HTTP.Response.Body = respBody.Content()
 		ro.HTTP.Response.ContentLength = respBody.Length()
 	} else {
-		_, _ = io.Copy(w, resp.Body)
+		_, err = io.Copy(fw, resp.Body)
+	}
+	// A stream reset or a dropped connection cuts the body short.
+	if err != nil {
+		err = fmt.Errorf("write response: %w", err)
 	}
 }
 
@@ -180,5 +199,26 @@ func (h *h2Handler) setHeader(w http.ResponseWriter, header http.Header) {
 		for i := range v {
 			w.Header().Add(k, v[i])
 		}
+	}
+}
+
+// flushWriter flushes the response after each write, and skips the flush when
+// the write itself failed.
+type flushWriter struct {
+	w http.ResponseWriter
+}
+
+func (f flushWriter) Write(p []byte) (int, error) {
+	n, err := f.w.Write(p)
+	if err != nil {
+		return n, err
+	}
+	f.Flush()
+	return n, nil
+}
+
+func (f flushWriter) Flush() {
+	if fl, ok := f.w.(http.Flusher); ok {
+		fl.Flush()
 	}
 }

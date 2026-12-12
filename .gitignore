@@ -15,6 +15,8 @@ package-lock.json
 .codegraph/
 .claude/
 .remember/
+.memory/
+.superpowers/
 .build/
 __pycache__/
 

@@ -44,13 +44,13 @@ var ErrBypass = errors.New("bypass")
 type options struct {
 	// whitelist toggles between blacklist and whitelist mode.
 	// When false (default): matching addresses bypass the proxy.
-	// When true: only matching addresses bypass the proxy.
+	// When true: matching addresses use the proxy and all others bypass it.
 	whitelist bool
 
 	// network restricts this bypass to a specific network protocol.
-	// When set, the incoming network must match before address matchers
-	// are evaluated. Recognized values include "tcp" and "udp".
-	// An empty value disables the network check.
+	// When set, the incoming network must match as part of the base rule.
+	// Recognized values include "tcp" and "udp". An empty value
+	// disables the network check.
 	network string
 
 	// matchers holds static patterns provided at construction time
@@ -89,8 +89,8 @@ func WhitelistOption(whitelist bool) Option {
 }
 
 // NetworkOption restricts this bypass to a specific network protocol.
-// When set, Contains returns false when the incoming network does not
-// match, regardless of address matchers. Accepts values like "tcp" or "udp".
+// Network and address predicates are combined before whitelist mode is
+// applied to the resulting match. Accepts values like "tcp" or "udp".
 func NetworkOption(network string) Option {
 	return func(opts *options) {
 		opts.network = network
@@ -181,6 +181,7 @@ func (ps *patternSet) matchAny(addr string) bool {
 	if ps == nil {
 		return false
 	}
+	addr = trimDomainRootDot(addr)
 	if ps.ipRange.Match(addr) {
 		return true
 	}
@@ -197,28 +198,6 @@ func (ps *patternSet) matchAny(addr string) bool {
 	}
 
 	return ps.wildcard.Match(addr)
-}
-
-// matchHost reports whether host (a domain, optionally with port) matches the
-// address or wildcard patterns in the set. CIDR/IP-range checks are skipped
-// because an IP literal is already covered by matchAny(addr). It returns false
-// if ps is nil or host is an IP literal, so callers can pass the route Host
-// unconditionally without double-matching IPs.
-func (ps *patternSet) matchHost(host string) bool {
-	if ps == nil || host == "" {
-		return false
-	}
-	h, _, _ := net.SplitHostPort(host)
-	if h == "" {
-		h = host
-	}
-	if ip := net.ParseIP(h); ip != nil {
-		return false
-	}
-	if ps.addr.Match(h) {
-		return true
-	}
-	return ps.wildcard.Match(h)
 }
 
 // localBypass is a Bypass that matches addresses against local pattern
@@ -306,22 +285,33 @@ func (p *localBypass) reload(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	patterns := append(p.options.matchers, v...)
+	patterns := make([]string, 0, len(p.options.matchers)+len(v))
+	patterns = append(patterns, p.options.matchers...)
+	patterns = append(patterns, v...)
 	p.logger.Debugf("load items %d", len(patterns))
 
-	p.mu.Lock()
-	if len(patterns) > 0 {
-		p.patterns = classifyPatterns(patterns, p.logger)
+	var ps *patternSet
+	if len(patterns) > 0 || p.hasExternalLoaders() {
+		ps = classifyPatterns(patterns, p.logger)
 	}
+
+	p.mu.Lock()
+	p.patterns = ps
 	p.mu.Unlock()
 
 	return nil
 }
 
+// hasExternalLoaders reports whether any external pattern source (file, Redis,
+// or HTTP) is configured.
+func (p *localBypass) hasExternalLoaders() bool {
+	return p.options.fileLoader != nil || p.options.redisLoader != nil || p.options.httpLoader != nil
+}
+
 // hasLoaders reports whether any external data source is configured,
 // which determines whether a background reload goroutine is needed.
 func (p *localBypass) hasLoaders() bool {
-	return p.options.fileLoader != nil || p.options.redisLoader != nil || p.options.httpLoader != nil || p.options.period > 0
+	return p.hasExternalLoaders() || p.options.period > 0
 }
 
 // classifyPatterns sorts raw pattern strings into typed matchers.
@@ -333,6 +323,7 @@ func classifyPatterns(patterns []string, log logger.Logger) *patternSet {
 	var ipRanges []xnet.IPRange
 
 	for _, pattern := range patterns {
+		pattern = trimDomainRootDot(pattern)
 		if _, inet, err := net.ParseCIDR(pattern); err == nil {
 			inets = append(inets, inet)
 			continue
@@ -363,13 +354,29 @@ func classifyPatterns(patterns []string, log logger.Logger) *patternSet {
 	}
 }
 
+// trimDomainRootDot returns the canonical form of a domain address by
+// removing its optional DNS root dot while preserving any port.
+func trimDomainRootDot(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err == nil {
+		host = strings.TrimSuffix(host, ".")
+		return net.JoinHostPort(host, port)
+	}
+	if net.ParseIP(addr) == nil {
+		return strings.TrimSuffix(addr, ".")
+	}
+	return addr
+}
+
 // load reads patterns from file, Redis and HTTP loaders if configured.
 func (p *localBypass) load(ctx context.Context) (patterns []string, err error) {
+	var errs []error
 	if p.options.fileLoader != nil {
 		if lister, ok := p.options.fileLoader.(loader.Lister); ok {
 			list, er := lister.List(ctx)
 			if er != nil {
 				p.logger.Warnf("file loader: %v", er)
+				errs = append(errs, er)
 			}
 			for _, s := range list {
 				if line := p.parseLine(s); line != "" {
@@ -380,8 +387,12 @@ func (p *localBypass) load(ctx context.Context) (patterns []string, err error) {
 			r, er := p.options.fileLoader.Load(ctx)
 			if er != nil {
 				p.logger.Warnf("file loader: %v", er)
+				errs = append(errs, er)
 			}
-			if v, _ := p.parsePatterns(r); v != nil {
+			if v, er := p.parsePatterns(r); er != nil {
+				p.logger.Warnf("file loader: %v", er)
+				errs = append(errs, er)
+			} else if v != nil {
 				patterns = append(patterns, v...)
 			}
 		}
@@ -391,14 +402,19 @@ func (p *localBypass) load(ctx context.Context) (patterns []string, err error) {
 			list, er := lister.List(ctx)
 			if er != nil {
 				p.logger.Warnf("redis loader: %v", er)
+				errs = append(errs, er)
 			}
 			patterns = append(patterns, list...)
 		} else {
 			r, er := p.options.redisLoader.Load(ctx)
 			if er != nil {
 				p.logger.Warnf("redis loader: %v", er)
+				errs = append(errs, er)
 			}
-			if v, _ := p.parsePatterns(r); v != nil {
+			if v, er := p.parsePatterns(r); er != nil {
+				p.logger.Warnf("redis loader: %v", er)
+				errs = append(errs, er)
+			} else if v != nil {
 				patterns = append(patterns, v...)
 			}
 		}
@@ -407,12 +423,17 @@ func (p *localBypass) load(ctx context.Context) (patterns []string, err error) {
 		r, er := p.options.httpLoader.Load(ctx)
 		if er != nil {
 			p.logger.Warnf("http loader: %v", er)
+			errs = append(errs, er)
 		}
-		if v, _ := p.parsePatterns(r); v != nil {
+		if v, er := p.parsePatterns(r); er != nil {
+			p.logger.Warnf("http loader: %v", er)
+			errs = append(errs, er)
+		} else if v != nil {
 			patterns = append(patterns, v...)
 		}
 	}
 
+	err = errors.Join(errs...)
 	return
 }
 
@@ -434,65 +455,64 @@ func (p *localBypass) parsePatterns(r io.Reader) (patterns []string, err error) 
 	return
 }
 
+// Contains reports whether the address is a bypass match. opts may carry the
+// caller's own name for the destination (the host a resolved address came
+// from), which is matched as well: a rule written for a domain has to decide a
+// flow whose address is already an IP.
 func (p *localBypass) Contains(ctx context.Context, network, addr string, opts ...bypass.Option) bool {
 	if addr == "" || p == nil {
 		return false
 	}
 
-	var o bypass.Options
+	var options bypass.Options
 	for _, opt := range opts {
 		if opt != nil {
-			opt(&o)
+			opt(&options)
 		}
 	}
 
-	decision := p.decide(network, addr, o.Host)
+	decision := p.decide(network, addr, options.Host)
 
 	log := p.logger.WithFields(map[string]any{
 		"sid": ctxvalue.SidFromContext(ctx),
 	})
+	if options.Host != "" && options.Host != addr {
+		log = log.WithFields(map[string]any{"host": options.Host})
+	}
 	log.Debugf("%s: %s, whitelist: %t", decision, addr, p.options.whitelist)
 
 	return decision == decisionBypass
 }
 
-// decide returns the bypass decision for the given address, applying the
-// whitelist or blacklist mode to the pattern match result.
-func (p *localBypass) decide(network string, addr string, host string) bypassDecision {
+// decide returns the bypass decision for the given address. Network and
+// address predicates form one base match, then whitelist mode is applied once
+// to that combined result. host is the caller's name for the destination (the
+// domain an address was resolved from, typically); a rule may name that instead
+// of the address, so either one matching counts as the destination matching.
+func (p *localBypass) decide(network string, addr, host string) bypassDecision {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
-	if p.options.network != "" && p.options.network != network {
+	matched := p.options.network == "" || p.options.network == network
+	if p.patterns != nil {
+		hit := p.patterns.matchAny(addr)
+		if !hit && host != "" && host != addr {
+			hit = p.patterns.matchAny(host)
+		}
+		matched = matched && hit
+	} else if p.options.network == "" || p.hasExternalLoaders() || len(p.options.matchers) > 0 {
+		// A bypass with no predicates, or with address sources that have not
+		// yet loaded patterns, has no base match.
+		matched = false
+	}
+
+	// Whitelist is a top-level negation of the normal blacklist decision:
+	// blacklist mode proxies a failed combined match, while whitelist mode
+	// proxies a successful combined match.
+	if matched == p.options.whitelist {
 		return decisionProxy
 	}
-
-	if p.patterns == nil {
-		if p.options.network != "" {
-			if p.options.whitelist {
-				return decisionProxy
-			}
-			return decisionBypass
-		}
-
-		return decisionProxy
-	}
-
-	matched := p.patterns.matchAny(addr) || p.patterns.matchHost(host)
-
-	if p.options.whitelist {
-		// Whitelist mode: the pattern set specifies addresses that MUST use the proxy.
-		// Matched addresses go through the proxy; unmatched addresses bypass.
-		if matched {
-			return decisionProxy
-		}
-		return decisionBypass
-	}
-	// Blacklist mode: the pattern set specifies addresses that should bypass the proxy.
-	// Matched addresses bypass; unmatched addresses go through the proxy.
-	if matched {
-		return decisionBypass
-	}
-	return decisionProxy
+	return decisionBypass
 }
 
 func (p *localBypass) IsWhitelist() bool {
@@ -581,8 +601,17 @@ func (p *bypassGroup) evaluate(ctx context.Context, network, addr string, opts .
 	return decisionProxy
 }
 
-// IsWhitelist always returns false for a group, since the group may contain
-// a mix of whitelist and blacklist rules.
+// IsWhitelist reports whether the group acts as a pure whitelist: every
+// member is a whitelist rule. A mixed group is neither pure whitelist nor
+// pure blacklist, so it reports false.
 func (p *bypassGroup) IsWhitelist() bool {
-	return false
+	if len(p.bypasses) == 0 {
+		return false
+	}
+	for _, bp := range p.bypasses {
+		if !bp.IsWhitelist() {
+			return false
+		}
+	}
+	return true
 }

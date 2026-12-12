@@ -16,6 +16,7 @@ import (
 	"github.com/go-gost/x/internal/net/dialer"
 	"github.com/go-gost/x/internal/net/udp"
 	xmetrics "github.com/go-gost/x/metrics"
+	xrecorder "github.com/go-gost/x/recorder"
 )
 
 var (
@@ -23,6 +24,19 @@ var (
 	// with no nodes.
 	ErrEmptyRoute = errors.New("empty route")
 )
+
+// retryableHandshaker is implemented by errors that signal the enclosing
+// chain hop may retry the handshake once (e.g. TLS ECH retry configs).
+type retryableHandshaker interface {
+	RetryableHandshake() bool
+}
+
+// isRetryableHandshake reports whether err (or any error it wraps) signals a
+// retryable handshake failure.
+func isRetryableHandshake(err error) bool {
+	var e retryableHandshaker
+	return errors.As(err, &e) && e.RetryableHandshake()
+}
 
 var (
 	// DefaultRoute is a fallback route that dials the target directly
@@ -48,7 +62,13 @@ func (*defaultRoute) Dial(ctx context.Context, network, address string, opts ...
 		netd.Mark = options.SockOpts.Mark
 	}
 
-	return netd.Dial(ctx, network, address)
+	tStart := time.Now()
+	conn, err := netd.Dial(ctx, network, address)
+	RecordTargetHop(ctx, address, time.Since(tStart), err)
+	if err != nil {
+		return nil, err
+	}
+	return conn, nil
 }
 
 func (*defaultRoute) Bind(ctx context.Context, network, address string, opts ...chain.BindOption) (net.Listener, error) {
@@ -59,11 +79,9 @@ func (*defaultRoute) Bind(ctx context.Context, network, address string, opts ...
 
 	switch network {
 	case "tcp", "tcp4", "tcp6":
-		addr, err := net.ResolveTCPAddr(network, address)
-		if err != nil {
-			return nil, err
-		}
-		return net.ListenTCP(network, addr)
+		lc := net.ListenConfig{}
+		lc.SetMultipathTCP(false)
+		return lc.Listen(context.Background(), network, address)
 	case "udp", "udp4", "udp6":
 		addr, err := net.ResolveUDPAddr(network, address)
 		if err != nil {
@@ -155,7 +173,9 @@ func (r *chainRoute) Dial(ctx context.Context, network, address string, opts ...
 		return nil, err
 	}
 
+	tStart := time.Now()
 	cc, err := r.getNode(len(r.Nodes())-1).Options().Transport.Connect(ctx, conn, network, address)
+	RecordTargetHop(ctx, address, time.Since(tStart), err)
 	if err != nil {
 		if conn != nil {
 			conn.Close()
@@ -199,8 +219,11 @@ func (r *chainRoute) Bind(ctx context.Context, network, address string, opts ...
 }
 
 func (r *chainRoute) connect(ctx context.Context, logger logger.Logger) (conn net.Conn, err error) {
+	resetPath(ctx, chainName(r.options.Chain))
 	network := "ip"
 	node := r.nodes[0]
+	failedNode := node
+	recordChainName(ctx, chainName(r.options.Chain))
 
 	defer func() {
 		if r.options.Chain != nil {
@@ -208,19 +231,12 @@ func (r *chainRoute) connect(ctx context.Context, logger logger.Logger) (conn ne
 			if m, ok := r.options.Chain.(selector.Markable); ok && m != nil {
 				marker = m.Marker()
 			}
-			var name string
-			if cn, _ := r.options.Chain.(chainNamer); cn != nil {
-				name = cn.Name()
-			}
 			// chain error
 			if err != nil {
 				if marker != nil {
 					marker.Mark()
 				}
-				if v := xmetrics.GetCounter(xmetrics.MetricChainErrorsCounter,
-					metrics.Labels{"chain": name, "node": node.Name}); v != nil {
-					v.Inc()
-				}
+				r.recordChainError(failedNode)
 				return
 			}
 
@@ -230,27 +246,65 @@ func (r *chainRoute) connect(ctx context.Context, logger logger.Logger) (conn ne
 		}
 	}()
 
-	addr, err := xnet.Resolve(ctx, network, node.Addr, node.Options().Resolver, node.Options().HostMapper, logger)
+	start := time.Now()
+	addrs, err := xnet.ResolveAll(ctx, network, node.Addr, node.Options().Resolver, node.Options().HostMapper, logger)
 	marker := node.Marker()
 	if err != nil {
+		ChainRecorded(chainName(r.options.Chain), 0, node.Name, time.Since(start), errResolve)
+		recordPath(ctx, xrecorder.PathHop{Chain: chainName(r.options.Chain), Hop: 0, Node: node.Name, Addr: node.Addr, ConnectMs: hopMs(time.Since(start)), Err: "resolve"})
 		if marker != nil {
 			marker.Mark()
 		}
 		return
 	}
 
-	start := time.Now()
-	cc, err := node.Options().Transport.Dial(ctx, addr)
-	if err != nil {
-		if marker != nil {
-			marker.Mark()
+	var cn net.Conn
+	var dialedAddr string
+	for _, addr := range orderCandidates(node.Addr, addrs) {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+			return
 		}
-		return
+		dialedAddr = addr
+		for attempt := 0; ; attempt++ {
+			if ctx.Err() != nil {
+				err = ctx.Err()
+				break
+			}
+			cc, derr := node.Options().Transport.Dial(ctx, addr)
+			if derr != nil {
+				err = derr
+				// Dialers that complete the TLS handshake inside Dial (quic,
+				// grpc, h3, ...) report ECH retries from Dial, not Handshake.
+				if attempt == 0 && isRetryableHandshake(derr) {
+					continue
+				}
+				ChainRecorded(chainName(r.options.Chain), 0, node.Name, time.Since(start), errDial)
+				recordPath(ctx, xrecorder.PathHop{Chain: chainName(r.options.Chain), Hop: 0, Node: node.Name, Addr: addr, ConnectMs: hopMs(time.Since(start)), Err: "dial"})
+				markAddrFailed(node.Addr, addr)
+				break
+			}
+			hn, herr := node.Options().Transport.Handshake(ctx, cc)
+			if herr == nil {
+				markAddrOK(node.Addr, addr)
+				cn, err = hn, nil
+				break
+			}
+			cc.Close()
+			err = herr
+			if attempt == 0 && isRetryableHandshake(herr) {
+				continue
+			}
+			ChainRecorded(chainName(r.options.Chain), 0, node.Name, time.Since(start), errHandshake)
+			recordPath(ctx, xrecorder.PathHop{Chain: chainName(r.options.Chain), Hop: 0, Node: node.Name, Addr: addr, ConnectMs: hopMs(time.Since(start)), Err: "handshake"})
+			markAddrFailed(node.Addr, addr)
+			break
+		}
+		if err == nil {
+			break
+		}
 	}
-
-	cn, err := node.Options().Transport.Handshake(ctx, cc)
 	if err != nil {
-		cc.Close()
 		if marker != nil {
 			marker.Mark()
 		}
@@ -260,22 +314,25 @@ func (r *chainRoute) connect(ctx context.Context, logger logger.Logger) (conn ne
 		marker.Reset()
 	}
 
-	if r.options.Chain != nil {
-		var name string
-		if cn, _ := r.options.Chain.(chainNamer); cn != nil {
-			name = cn.Name()
-		}
-		if v := xmetrics.GetObserver(xmetrics.MetricNodeConnectDurationObserver,
-			metrics.Labels{"chain": name, "node": node.Name}); v != nil {
-			v.Observe(time.Since(start).Seconds())
-		}
-	}
+	r.observeNodeConnectDuration(node, time.Since(start))
+	ChainRecorded(chainName(r.options.Chain), 0, node.Name, time.Since(start), nil)
+	recordPath(ctx, xrecorder.PathHop{Chain: chainName(r.options.Chain), Hop: 0, Node: node.Name, Addr: dialedAddr, ConnectMs: hopMs(time.Since(start))})
 
 	preNode := node
-	for _, node := range r.nodes[1:] {
+	var (
+		addr string
+		cc   net.Conn
+	)
+	for index := 1; index < len(r.nodes); index++ {
+		node = r.nodes[index]
+		failedNode = node
+		start := time.Now()
+
 		marker := node.Marker()
 		addr, err = xnet.Resolve(ctx, network, node.Addr, node.Options().Resolver, node.Options().HostMapper, logger)
 		if err != nil {
+			ChainRecorded(chainName(r.options.Chain), index, node.Name, time.Since(start), errResolve)
+			recordPath(ctx, xrecorder.PathHop{Chain: chainName(r.options.Chain), Hop: index, Node: node.Name, Addr: node.Addr, ConnectMs: hopMs(time.Since(start)), Err: "resolve"})
 			cn.Close()
 			if marker != nil {
 				marker.Mark()
@@ -284,6 +341,8 @@ func (r *chainRoute) connect(ctx context.Context, logger logger.Logger) (conn ne
 		}
 		cc, err = preNode.Options().Transport.Connect(ctx, cn, "tcp", addr)
 		if err != nil {
+			ChainRecorded(chainName(r.options.Chain), index, node.Name, time.Since(start), errDial)
+			recordPath(ctx, xrecorder.PathHop{Chain: chainName(r.options.Chain), Hop: index, Node: node.Name, Addr: addr, ConnectMs: hopMs(time.Since(start)), Err: "dial"})
 			if cc != nil {
 				cc.Close()
 			}
@@ -296,6 +355,8 @@ func (r *chainRoute) connect(ctx context.Context, logger logger.Logger) (conn ne
 		var cc2 net.Conn
 		cc2, err = node.Options().Transport.Handshake(ctx, cc)
 		if err != nil {
+			ChainRecorded(chainName(r.options.Chain), index, node.Name, time.Since(start), errHandshake)
+			recordPath(ctx, xrecorder.PathHop{Chain: chainName(r.options.Chain), Hop: index, Node: node.Name, Addr: addr, ConnectMs: hopMs(time.Since(start)), Err: "handshake"})
 			if cc2 != nil {
 				cc2.Close()
 			}
@@ -311,12 +372,44 @@ func (r *chainRoute) connect(ctx context.Context, logger logger.Logger) (conn ne
 			marker.Reset()
 		}
 
+		r.observeNodeConnectDuration(node, time.Since(start))
+		ChainRecorded(chainName(r.options.Chain), index, node.Name, time.Since(start), nil)
+		recordPath(ctx, xrecorder.PathHop{Chain: chainName(r.options.Chain), Hop: index, Node: node.Name, Addr: addr, ConnectMs: hopMs(time.Since(start))})
+
 		cn = cc
 		preNode = node
 	}
 
 	conn = cn
 	return
+}
+
+func (r *chainRoute) recordChainError(node *chain.Node) {
+	if r.options.Chain == nil || node == nil {
+		return
+	}
+	var name string
+	if cn, _ := r.options.Chain.(chainNamer); cn != nil {
+		name = cn.Name()
+	}
+	if v := xmetrics.GetCounter(xmetrics.MetricChainErrorsCounter,
+		metrics.Labels{"chain": name, "node": node.Name}); v != nil {
+		v.Inc()
+	}
+}
+
+func (r *chainRoute) observeNodeConnectDuration(node *chain.Node, d time.Duration) {
+	if r.options.Chain == nil || node == nil {
+		return
+	}
+	var name string
+	if cn, _ := r.options.Chain.(chainNamer); cn != nil {
+		name = cn.Name()
+	}
+	if v := xmetrics.GetObserver(xmetrics.MetricNodeConnectDurationObserver,
+		metrics.Labels{"chain": name, "node": node.Name}); v != nil {
+		v.Observe(d.Seconds())
+	}
 }
 
 func (r *chainRoute) getNode(index int) *chain.Node {

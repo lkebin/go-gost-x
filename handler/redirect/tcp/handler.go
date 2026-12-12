@@ -5,9 +5,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-gost/core/bypass"
@@ -35,10 +39,11 @@ func init() {
 }
 
 type redirectHandler struct {
-	md       metadata
-	options  handler.Options
-	recorder recorder.RecorderObject
-	certPool tls_util.CertPool
+	md              metadata
+	options         handler.Options
+	recorder        recorder.RecorderObject
+	sessionRecorder *xrecorder.SessionRecorder
+	certPool        tls_util.CertPool
 }
 
 func NewHandler(opts ...handler.Option) handler.Handler {
@@ -63,6 +68,10 @@ func (h *redirectHandler) Init(md md.Metadata) (err error) {
 			break
 		}
 	}
+
+	h.sessionRecorder = xrecorder.NewSessionRecorder(h.recorder.Recorder, xrecorder.SessionRecorderOptions{
+		Period: h.md.recorderPeriod,
+	})
 
 	if h.md.certificate != nil && h.md.privateKey != nil {
 		h.certPool = tls_util.NewMemoryCertPool()
@@ -101,6 +110,9 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 	pStats := xstats.Stats{}
 	conn = stats_wrapper.WrapConn(conn, &pStats)
 
+	session := h.sessionRecorder.NewSession(ctx, &pStats)
+	ctx = ictx.ContextWithSession(ctx, session)
+
 	defer func() {
 		if err != nil {
 			ro.Err = err.Error()
@@ -108,7 +120,7 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 		ro.InputBytes = pStats.Get(stats.KindInputBytes)
 		ro.OutputBytes = pStats.Get(stats.KindOutputBytes)
 		ro.Duration = time.Since(start)
-		if err := ro.Record(ctx, h.recorder.Recorder); err != nil {
+		if err := session.Finish(ctx, *ro); err != nil {
 			log.Errorf("record: %v", err)
 		}
 
@@ -145,11 +157,23 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 
 	// Check bypass on dstAddr before sniffing — the sniffer only matches the
 	// sniffed req.Host, so IP/CIDR rules miss connections carrying a hostname.
+	// Skip in whitelist mode: a domain-only allowlist never matches the bare
+	// destination IP, and rejecting here would kill sniffed-host decisions
+	// (e.g. example.com in the whitelist) before sniffing can run.
 	if h.options.Bypass != nil &&
+		!h.options.Bypass.IsWhitelist() &&
 		h.options.Bypass.Contains(ctx, dstAddr.Network(), dstAddr.String(), bypass.WithService(h.options.Service)) {
 		log.Debug("bypass: ", dstAddr)
 		return xbypass.ErrBypass
 	}
+
+	// The host this connection's fallbacks are routed by, when sniffing names
+	// one. Fallback dials below target the destination IP but must keep being
+	// decided by the host the flow was authorized for, or a hostname rule
+	// silently becomes a direct connection. Atomic because a cleartext HTTP/2
+	// connection dials from one goroutine per stream; the raw-forward path
+	// below reads whatever the last dial named.
+	var sniffedRouteHost atomic.Value // string
 
 	if h.md.sniffing {
 		if h.md.sniffingTimeout > 0 {
@@ -164,20 +188,32 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 			conn.SetReadDeadline(time.Time{})
 		}
 
+		// routeHostFor names the flow the way the caller asked for it: the
+		// sniffed host with the destination port, which is what bypass and hop
+		// rules match.
+		routeHostFor := func(address string) string {
+			host, _, _ := net.SplitHostPort(address)
+			if host == "" {
+				host = address
+			}
+			_, port, _ := net.SplitHostPort(dstAddr.String())
+			return net.JoinHostPort(strings.Trim(host, "[]"), port)
+		}
+
 		dial := func(ctx context.Context, network, address string) (net.Conn, error) {
 			var cc net.Conn
 			var err error
+			// The host this call routes by, kept per call: concurrent streams of
+			// one HTTP/2 connection must never borrow each other's host.
+			var host string
 			if address != "" {
-				host, _, _ := net.SplitHostPort(address)
-				if host == "" {
-					host = address
-				}
-				_, port, _ := net.SplitHostPort(dstAddr.String())
-				address = net.JoinHostPort(strings.Trim(host, "[]"), port)
+				host = routeHostFor(address)
+				address = host
 				ro.Host = address
+				sniffedRouteHost.Store(host)
 
 				var buf bytes.Buffer
-				cc, err = h.options.Router.Dial(ictx.ContextWithBuffer(ctx, &buf), "tcp", address)
+				cc, err = h.options.Router.Dial(ictx.ContextWithRecorderObject(ictx.ContextWithBuffer(ctx, &buf), ro), "tcp", address)
 				ro.Route = buf.String()
 				if err != nil && !h.md.sniffingFallback {
 					return nil, err
@@ -188,8 +224,11 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 				if h.options.Bypass != nil && h.options.Bypass.Contains(ctx, "tcp", dstAddr.String(), bypass.WithService(h.options.Service)) {
 					return nil, xbypass.ErrBypass
 				}
+				if host != "" {
+					ctx = ictx.ContextWithRouteHost(ctx, host)
+				}
 				var buf bytes.Buffer
-				cc, err = h.options.Router.Dial(ictx.ContextWithBuffer(ctx, &buf), "tcp", dstAddr.String())
+				cc, err = h.options.Router.Dial(ictx.ContextWithRecorderObject(ictx.ContextWithBuffer(ctx, &buf), ro), "tcp", dstAddr.String())
 				ro.Route = buf.String()
 				ro.Host = dstAddr.String()
 			}
@@ -201,11 +240,45 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 		// hostname bypass and recording still run beforehand.
 		if h.md.sniffingDialOriginalDst {
 			dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+				var host string
+				if address != "" {
+					host = routeHostFor(address)
+					sniffedRouteHost.Store(host)
+				}
+				if host != "" {
+					ctx = ictx.ContextWithRouteHost(ctx, host)
+				}
 				var buf bytes.Buffer
-				cc, err := h.options.Router.Dial(ictx.ContextWithBuffer(ctx, &buf), "tcp", dstAddr.String())
+				cc, err := h.options.Router.Dial(ictx.ContextWithRecorderObject(ictx.ContextWithBuffer(ctx, &buf), ro), "tcp", dstAddr.String())
 				ro.Route = buf.String()
 				return cc, err
 			}
+		}
+
+		// Capture bytes consumed by the sniffer only when sniffingFallback is
+		// enabled, and stop capturing once an upstream dial succeeds so the
+		// buffer does not retain request/stream payloads or replay forwarded
+		// traffic.
+		origConn := conn
+		var capture *captureReader
+		var sniffReader io.Reader = br
+		if h.md.sniffingFallback {
+			capture = newCaptureReader(br)
+			sniffReader = capture
+		}
+		sniffConn := xnet.NewReadWriteConn(sniffReader, origConn, origConn)
+
+		var forwarded bool
+		baseDial := dial
+		dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+			cc, err := baseDial(ctx, network, address)
+			if err == nil && cc != nil {
+				forwarded = true
+				if capture != nil {
+					capture.Stop()
+				}
+			}
+			return cc, err
 		}
 
 		dialTLS := func(ctx context.Context, network, address string, cfg *tls.Config) (net.Conn, error) {
@@ -216,6 +289,7 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 			Websocket:           h.md.sniffingWebsocket,
 			WebsocketSampleRate: h.md.sniffingWebsocketSampleRate,
 			Recorder:            h.recorder.Recorder,
+			SessionRecorder:     h.sessionRecorder,
 			RecorderOptions:     h.recorder.Options,
 			Certificate:         h.md.certificate,
 			PrivateKey:          h.md.privateKey,
@@ -225,15 +299,11 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 			ReadTimeout:         h.md.readTimeout,
 		}
 
-		// Capture bytes consumed by the sniffer so we can replay
-		// them when sniffingFallback is enabled.
-		origConn := conn
-		capture := new(bytes.Buffer)
-		sniffConn := xnet.NewReadWriteConn(io.TeeReader(br, capture), origConn, origConn)
-
 		var sniffErr error
+		var handled bool
 		switch proto {
 		case sniffing.ProtoHTTP:
+			handled = true
 			sniffErr = sniffer.HandleHTTP(ctx, "tcp", sniffConn,
 				sniffing.WithService(h.options.Service),
 				sniffing.WithDial(dial),
@@ -247,6 +317,7 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 				return nil
 			}
 		case sniffing.ProtoTLS:
+			handled = true
 			sniffErr = sniffer.HandleTLS(ctx, ro.Network, sniffConn,
 				sniffing.WithService(h.options.Service),
 				sniffing.WithDial(dial),
@@ -260,19 +331,57 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 			}
 		}
 
-		if h.md.sniffingFallback {
+		// A protocol the sniffer does not classify (ssh, redis, or "" when
+		// nothing arrives within sniffing.timeout) has no error to report and
+		// nothing to fall back from, so it reaches raw forwarding to the
+		// original dstAddr — the way every non-HTTP/TLS protocol was handled
+		// before sniffing gained a failure path — unless sniffing.dropUnhandled
+		// asks for it to be dropped. sniffing.fallback only governs what
+		// happens after HTTP/TLS sniffing fails before forwarding and never
+		// overrides a bypass denial.
+		if !handled {
+			if h.md.sniffingDropUnhandled {
+				return fmt.Errorf("sniffing: protocol %q not handled, dropping: %w", proto, xbypass.ErrBypass)
+			}
+			log.Debugf("sniffing: protocol %q not handled, forwarding raw", proto)
+		} else if h.md.sniffingFallback && !forwarded && !errors.Is(sniffErr, xbypass.ErrBypass) {
 			log.Debugf("sniffing(%s) failed, falling back: %v", proto, sniffErr)
-			conn = xnet.NewReadWriteConn(io.MultiReader(capture, br), origConn, origConn)
-			// fall through to raw forwarding below
 		} else {
 			return sniffErr
 		}
+		if capture != nil {
+			if captured := capture.Bytes(); len(captured) > 0 {
+				conn = xnet.NewReadWriteConn(io.MultiReader(bytes.NewReader(captured), br), origConn, origConn)
+			} else {
+				conn = xnet.NewReadWriteConn(br, origConn, origConn)
+			}
+		} else {
+			conn = xnet.NewReadWriteConn(br, origConn, origConn)
+		}
+		// fall through to raw forwarding below
+	}
+
+	// Re-check bypass on dstAddr before raw forwarding. In whitelist mode the
+	// pre-sniffing check above is skipped, so this is what drops connections
+	// whose sniffed host didn't match (sniffingFallback) or that weren't
+	// sniffed at all (sniffing disabled).
+	if h.options.Bypass != nil &&
+		h.options.Bypass.Contains(ctx, dstAddr.Network(), dstAddr.String(), bypass.WithService(h.options.Service)) {
+		log.Debug("bypass: ", dstAddr)
+		return xbypass.ErrBypass
 	}
 
 	log.Debugf("%s >> %s", conn.RemoteAddr(), dstAddr)
 
+	// Raw forwarding still answers for the host the flow was sniffed for: a
+	// hostname rule must keep deciding the route even though the dialed
+	// address is the destination IP.
+	if host, _ := sniffedRouteHost.Load().(string); host != "" {
+		ctx = ictx.ContextWithRouteHost(ctx, host)
+	}
+
 	var buf bytes.Buffer
-	cc, err := h.options.Router.Dial(ictx.ContextWithBuffer(ctx, &buf), dstAddr.Network(), dstAddr.String())
+	cc, err := h.options.Router.Dial(ictx.ContextWithRecorderObject(ictx.ContextWithBuffer(ctx, &buf), ro), dstAddr.Network(), dstAddr.String())
 	ro.Route = buf.String()
 	if err != nil {
 		log.Error(err)
@@ -283,6 +392,8 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 	log = log.WithFields(map[string]any{"src": cc.LocalAddr().String(), "dst": cc.RemoteAddr().String()})
 	ro.SrcAddr = cc.LocalAddr().String()
 	ro.DstAddr = cc.RemoteAddr().String()
+
+	session.Start(*ro)
 
 	t := time.Now()
 	log.Infof("%s <-> %s", conn.RemoteAddr(), dstAddr)
@@ -305,4 +416,51 @@ func (h *redirectHandler) checkRateLimit(addr net.Addr) bool {
 	}
 
 	return true
+}
+
+func (h *redirectHandler) Close() error { return h.sessionRecorder.Close() }
+
+// captureReader tees bytes read from r into an internal buffer until Stop is
+// called. Once stopped, the buffer is released so subsequent reads pass
+// straight through without buffering.
+type captureReader struct {
+	r       io.Reader
+	mu      sync.Mutex
+	buf     *bytes.Buffer
+	stopped atomic.Bool
+}
+
+func newCaptureReader(r io.Reader) *captureReader {
+	return &captureReader{
+		r:   r,
+		buf: new(bytes.Buffer),
+	}
+}
+
+func (c *captureReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if n > 0 && !c.stopped.Load() {
+		c.mu.Lock()
+		if c.buf != nil {
+			c.buf.Write(p[:n])
+		}
+		c.mu.Unlock()
+	}
+	return n, err
+}
+
+func (c *captureReader) Stop() {
+	c.stopped.Store(true)
+	c.mu.Lock()
+	c.buf = nil
+	c.mu.Unlock()
+}
+
+func (c *captureReader) Bytes() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.buf == nil {
+		return nil
+	}
+	return c.buf.Bytes()
 }

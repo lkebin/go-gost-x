@@ -25,12 +25,12 @@ import (
 	"github.com/go-gost/x/internal/util/socks"
 	traffic_wrapper "github.com/go-gost/x/limiter/traffic/wrapper"
 	metrics "github.com/go-gost/x/metrics/wrapper"
-	xstats "github.com/go-gost/x/observer/stats"
 	stats_wrapper "github.com/go-gost/x/observer/stats/wrapper"
 	xrecorder "github.com/go-gost/x/recorder"
 )
 
-func (h *socks5Handler) handleUDP(ctx context.Context, conn net.Conn, network string, ro *xrecorder.HandlerRecorderObject, log logger.Logger) error {
+func (h *socks5Handler) handleUDP(ctx context.Context, conn net.Conn, network string, ro *xrecorder.HandlerRecorderObject, pStats stats.Stats, log logger.Logger) error {
+	ctx = ictx.ContextWithRecorderObject(ctx, ro)
 	log = log.WithFields(map[string]any{
 		"network": network,
 		"cmd":     network,
@@ -54,6 +54,7 @@ func (h *socks5Handler) handleUDP(ctx context.Context, conn net.Conn, network st
 	lc := xnet.ListenConfig{
 		Netns: h.options.Netns,
 	}
+	lc.ListenConfig.SetMultipathTCP(false)
 
 	cc, err := listenPacketInRange(ctx, &lc, network, host, h.md.udpBindMin, h.md.udpBindMax)
 	if err != nil {
@@ -74,7 +75,11 @@ func (h *socks5Handler) handleUDP(ctx context.Context, conn net.Conn, network st
 	// Verify the upstream chain is reachable before replying Success,
 	// per RFC 1928 §7.
 	var buf bytes.Buffer
-	c, err := h.options.Router.Dial(ictx.ContextWithBuffer(ctx, &buf), network, "") // UDP association
+	dialContext := ictx.ContextWithRecorderObject(ictx.ContextWithBuffer(ctx, &buf), ro)
+	if h.md.udpBindDevice {
+		dialContext = ictx.ContextWithUDPBindDevice(dialContext)
+	}
+	c, err := h.options.Router.Dial(dialContext, network, "") // UDP association
 	ro.Route = buf.String()
 	if err != nil {
 		log.Error(err)
@@ -95,20 +100,7 @@ func (h *socks5Handler) handleUDP(ctx context.Context, conn net.Conn, network st
 		return err
 	}
 
-	// A direct (no-chain) UDP association yields a raw *net.UDPConn, which
-	// cannot consume the domainAddr returned by udpConn.ReadFrom for
-	// ATYP=DOMAINNAME datagrams. Wrap it so domains are resolved through the
-	// configured resolver (hostMapper → resolver → system DNS) instead of the
-	// previous hardcoded net.ResolveUDPAddr in the SOCKS5 decode path.
-	// Chain-backed PacketConns (udpTunConn, udpRelayConn, ...) encode domains
-	// as ATYP=Domain themselves and are left untouched.
-	if _, isDirect := pc.(*net.UDPConn); isDirect {
-		pc = &resolvePacketConn{
-			PacketConn:  pc,
-			resolver:    h.options.Router.Options().Resolver,
-			hostMapper:  h.options.Router.Options().HostMapper,
-		}
-	}
+	pc = udp.ResolvePacketConn(ctx, pc, h.options.Router, log)
 
 	saddr := gosocks5.Addr{}
 	saddr.ParseFrom(cc.LocalAddr().String())
@@ -129,13 +121,10 @@ func (h *socks5Handler) handleUDP(ctx context.Context, conn net.Conn, network st
 	pc = metrics.WrapPacketConn(ro.Service, pc)
 
 	{
-		pStats := xstats.Stats{}
-		cc = stats_wrapper.WrapPacketConn(cc, &pStats)
-
-		defer func() {
-			ro.InputBytes += pStats.Get(stats.KindInputBytes)
-			ro.OutputBytes += pStats.Get(stats.KindOutputBytes)
-		}()
+		// The association's relay socket feeds the same counters as its control
+		// connection, so one session accounts for the whole association -- the
+		// two were already summed into the record.
+		cc = stats_wrapper.WrapPacketConn(cc, pStats)
 
 		clientID := ctxvalue.ClientIDFromContext(ctx)
 		cc = traffic_wrapper.WrapPacketConn(
@@ -178,6 +167,8 @@ func (h *socks5Handler) handleUDP(ctx context.Context, conn net.Conn, network st
 			log:        log,
 		}
 	}
+
+	ictx.SessionFromContext(ctx).Start(*ro)
 
 	r := udp.NewRelay(pc1, pc).
 		WithService(h.options.Service).
@@ -249,55 +240,6 @@ func (f *filteredPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error
 			return
 		}
 	}
-}
-
-// resolvePacketConn wraps the upstream net.PacketConn for a direct (no-chain)
-// UDP association and resolves domain addresses to IPs in WriteTo calls.
-//
-// udpConn.ReadFrom now returns a domainAddr for ATYP=DOMAINNAME datagrams so
-// the domain survives to the chain; a raw *net.UDPConn cannot consume a
-// domainAddr (WriteTo needs *net.UDPAddr), so direct connections are wrapped
-// here. Resolution order is hostMapper → configured resolver → system DNS, so a
-// configured resolver (e.g. resolver=1.1.1.1) is honored instead of leaking
-// through the system resolver.
-type resolvePacketConn struct {
-	net.PacketConn
-	resolver   resolver.Resolver
-	hostMapper hosts.HostMapper
-}
-
-func (c *resolvePacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
-	host, portStr, err := net.SplitHostPort(addr.String())
-	if err != nil {
-		return c.PacketConn.WriteTo(b, addr)
-	}
-	if net.ParseIP(host) != nil {
-		return c.PacketConn.WriteTo(b, addr)
-	}
-
-	var ips []net.IP
-	if c.hostMapper != nil {
-		ips, _ = c.hostMapper.Lookup(context.Background(), "ip", host)
-	}
-	if len(ips) == 0 && c.resolver != nil {
-		ips, _ = c.resolver.Resolve(context.Background(), "ip", host)
-	}
-	if len(ips) == 0 {
-		ips, _ = net.LookupIP(host)
-	}
-	if len(ips) == 0 {
-		return 0, fmt.Errorf("socks5 udp: cannot resolve %s", host)
-	}
-
-	ip := ips[0]
-	for _, candidate := range ips {
-		if candidate.To4() != nil {
-			ip = candidate
-			break
-		}
-	}
-	port, _ := strconv.Atoi(portStr)
-	return c.PacketConn.WriteTo(b, &net.UDPAddr{IP: ip, Port: port})
 }
 
 // domainResolvePacketConn wraps a net.PacketConn and resolves domain

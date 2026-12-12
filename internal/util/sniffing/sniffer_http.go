@@ -11,10 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-gost/core/bypass"
 	"github.com/go-gost/core/logger"
 	"github.com/go-gost/core/observer/stats"
-	xbypass "github.com/go-gost/x/bypass"
 	xctx "github.com/go-gost/x/ctx"
 	xio "github.com/go-gost/x/internal/io"
 	xnet "github.com/go-gost/x/internal/net"
@@ -24,6 +22,23 @@ import (
 	stats_wrapper "github.com/go-gost/x/observer/stats/wrapper"
 	xrecorder "github.com/go-gost/x/recorder"
 )
+
+// syncRouting copies the routing metadata the caller's object accumulated
+// during the upstream dial onto the record this sniffer writes. HandleHTTP
+// records on a clone taken before the dial, so without this refresh every HTTP
+// flow would be recorded without its hops: a request history that reads the
+// path would call a tunnelled flow direct, and on a keep-alive connection that
+// reading would stand until the caller's own record arrives at close.
+func syncRouting(dst, src *xrecorder.HandlerRecorderObject) {
+	if dst == nil || src == nil || dst == src {
+		return
+	}
+	// A fresh slice: the clone shares the caller's backing array, so replacing
+	// hops in place here would rewrite the caller's own record.
+	dst.Path = append([]xrecorder.PathHop(nil), src.Path...)
+	dst.Chain = src.Chain
+	dst.Route = src.Route
+}
 
 // HandleHTTP sniffs and proxies an HTTP connection. It reads the initial
 // request, applies bypass rules, and forwards traffic to the upstream.
@@ -44,13 +59,13 @@ func (h *Sniffer) HandleHTTP(ctx context.Context, network string, conn net.Conn,
 		return err
 	}
 
-	log := ho.log
+	log := ho.Log
 	if log.IsLevelEnabled(logger.TraceLevel) {
 		dump, _ := httputil.DumpRequest(req, false)
 		log.Trace(string(dump))
 	}
 
-	ro := ho.recorderObject
+	ro := ho.RecorderObject
 
 	// Copy ro so that all internal recording (cache-hit serveCachedResponse
 	// and cache-miss httpRoundTrip) happens on a local clone, preventing
@@ -69,27 +84,45 @@ func (h *Sniffer) HandleHTTP(ctx context.Context, network string, conn net.Conn,
 		return h.serveH2(ctx, network, xnet.NewReadWriteConn(br, conn, conn), &ho)
 	}
 
-	host := normalizeHost(req.Host, "80")
-	if host != "" {
-		ro.Host = host
-		log = log.WithFields(map[string]any{"host": host})
-
-		if ho.bypass != nil && ho.bypass.Contains(ctx, network, host, bypass.WithService(ho.service)) {
-			return xbypass.ErrBypass
-		}
-	}
-
-	dialFn := ho.dial
+	dialFn := ho.Dial
 	if dialFn == nil {
 		dialFn = (&net.Dialer{}).DialContext
 	}
 
 	var (
 		cc           net.Conn
+		host         string
 		upstreamHost string
 	)
+	defer func() {
+		if cc != nil {
+			cc.Close()
+		}
+	}()
 
 	for {
+		// Authorize this request against the bypass in effect now. Doing it
+		// here rather than once before the loop is what makes the gate hold
+		// for every request on the connection: a later request can name
+		// another host, can be answered from the cache without a dial, and
+		// can arrive after the bypass was reloaded.
+		if reqHost := normalizeHost(req.Host, "80"); reqHost != "" {
+			if reqHost != host {
+				log = log.WithFields(map[string]any{"host": reqHost})
+			}
+			host = reqHost
+			ro.Host = host
+		}
+		if err := ho.CheckBypass(ctx, network, host); err != nil {
+			return err
+		}
+
+		// A request naming another host needs its own upstream.
+		if cc != nil && host != upstreamHost {
+			cc.Close()
+			cc = nil
+		}
+
 		// Initialize HTTP recorder fields for this request.
 		ro.HTTP = &xrecorder.HTTPRecorderObject{
 			Host:   req.Host,
@@ -125,6 +158,9 @@ func (h *Sniffer) HandleHTTP(ctx context.Context, network string, conn net.Conn,
 		if !freshHit {
 			if cc == nil {
 				cc, err = dialFn(ctx, network, host)
+				// The chain writes its hops onto the caller's object while it
+				// dials; this record was cloned before that.
+				syncRouting(ro, ho.RecorderObject)
 				if err != nil {
 					if staleResp != nil && h.Cache != nil && h.Cache.ServeStale() {
 						ro.Time = time.Now()
@@ -177,15 +213,8 @@ func (h *Sniffer) HandleHTTP(ctx context.Context, network string, conn net.Conn,
 			log.Trace(string(dump))
 		}
 
-		// Re-dial on host change (DNS override reuses same conn for same host).
-		if reqHost := normalizeHost(req.Host, "80"); reqHost != "" && reqHost != upstreamHost {
-			cc.Close()
-			cc = nil
-			host = reqHost
-			ro.Host = reqHost
-
-			log = log.WithFields(map[string]any{"host": reqHost})
-		}
+		// The next iteration authorizes this request and re-dials when it
+		// names a host other than the one cc is connected to.
 	}
 }
 
@@ -239,6 +268,8 @@ func (h *Sniffer) httpRoundTrip(ctx context.Context, rw, cc io.ReadWriteCloser, 
 	req.Header.Del("Gost-Record")
 
 	ro.Time = time.Now()
+	session := h.sessionRecorder().NewSession(ctx, pStats)
+	session.Start(*ro)
 	log.Infof("%s <-> %s", ro.RemoteAddr, req.Host)
 	defer func() {
 		if err != nil {
@@ -247,7 +278,7 @@ func (h *Sniffer) httpRoundTrip(ctx context.Context, rw, cc io.ReadWriteCloser, 
 		ro.InputBytes = pStats.Get(stats.KindInputBytes)
 		ro.OutputBytes = pStats.Get(stats.KindOutputBytes)
 		ro.Duration = time.Since(ro.Time)
-		if rerr := ro.Record(ctx, h.Recorder); rerr != nil {
+		if rerr := session.Finish(ctx, *ro); rerr != nil {
 			log.Errorf("record: %v", rerr)
 		}
 
